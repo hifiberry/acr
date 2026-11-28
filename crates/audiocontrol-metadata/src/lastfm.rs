@@ -694,7 +694,9 @@ impl LastfmClient {
             }
             if let Err(e) = SecurityStore::set(LASTFM_SERVER_STORE, &server.api_root) {
                 log::warn!("Failed to store Last.fm server, dropping the stored session: {}", e);
-                let _ = SecurityStore::remove(LASTFM_SESSION_KEY_STORE);
+                if let Err(e) = SecurityStore::remove(LASTFM_SESSION_KEY_STORE) {
+                    error!("Could not drop the Last.fm session key stored without its server: {}", e);
+                }
                 return;
             }
             debug!("Stored Last.fm session key in security store");

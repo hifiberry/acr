@@ -31,9 +31,7 @@ hbfm. Set both URLs in `services.lastfm` of `metadata.json`:
 "lastfm": {
   "enable": true,
   "api_root": "https://scrobble.example.org/2.0/",
-  "auth_url": "https://scrobble.example.org/api/auth/",
-  "api_key": "",
-  "api_secret": ""
+  "auth_url": "https://scrobble.example.org/api/auth/"
 }
 ```
 
@@ -47,8 +45,11 @@ hbfm. Set both URLs in `services.lastfm` of `metadata.json`:
   the API root beside the session, and a session made with another server is
   not loaded, so after a change the user connects again. Sessions stored
   before this setting existed count as Last.fm's.
-- `api_key` and `api_secret` must be a key the server issued, or empty for
-  the built-in one.
+- The setting is read whenever the section exists, `enable` or not, because
+  the scrobbler runs from its own entry.
+- The key sent to the server is `api_key`/`api_secret` of the `lastfm` entry
+  in `action_plugins` (empty: the built-in key). For a server that verifies
+  signatures, put the key it issued there.
 
 ## Security
 

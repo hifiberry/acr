@@ -678,25 +678,26 @@ impl LastfmClient {
     /// Store credentials to security store
     fn store_credentials_to_store(&self) {
         if let Some(session_key) = &self.credentials.session_key {
-            // The server first: a session key stored without it would be
-            // taken for a Last.fm one on the next start.
-            match scrobble_server() {
-                Ok(server) => {
-                    if let Err(e) = SecurityStore::set(LASTFM_SERVER_STORE, &server.api_root) {
-                        log::warn!("Failed to store Last.fm server: {}", e);
-                        return;
-                    }
-                }
+            let server = match scrobble_server() {
+                Ok(server) => server,
                 Err(e) => {
                     log::warn!("Not storing the Last.fm session: {}", e);
                     return;
                 }
-            }
+            };
+            // The key first, then the server it belongs to. A key stored
+            // without its server would be sent to whatever server the old
+            // marker names on the next start, so it is removed again.
             if let Err(e) = SecurityStore::set(LASTFM_SESSION_KEY_STORE, session_key) {
                 log::warn!("Failed to store Last.fm session key: {}", e);
-            } else {
-                debug!("Stored Last.fm session key in security store");
+                return;
             }
+            if let Err(e) = SecurityStore::set(LASTFM_SERVER_STORE, &server.api_root) {
+                log::warn!("Failed to store Last.fm server, dropping the stored session: {}", e);
+                let _ = SecurityStore::remove(LASTFM_SESSION_KEY_STORE);
+                return;
+            }
+            debug!("Stored Last.fm session key in security store");
         }
         
         if let Some(username) = &self.credentials.username {

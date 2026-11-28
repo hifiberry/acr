@@ -30,7 +30,7 @@ pub(crate) mod test_support;
 
 use acr_types::config::get_service_config;
 use acr_types::Artist;
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 
 /// Trait for services that can update artist metadata.
 pub trait ArtistUpdater {
@@ -112,6 +112,13 @@ fn initialize_lastfm(config: &serde_json::Value) {
             .unwrap_or(false); // Default to disabled if not specified
 
         if enabled {
+            match lastfm::configure_scrobble_server(lastfm_config) {
+                Ok(server) => info!("Last.fm: scrobble server {}", server.api_root),
+                Err(e) => {
+                    error!("Last.fm stays off: {}", e);
+                    return;
+                }
+            }
             // Initialize with default API credentials
             if let Err(e) = lastfm::LastfmClient::initialize_with_defaults() {
                 warn!("Failed to initialize Last.fm client: {}", e);

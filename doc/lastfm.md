@@ -22,6 +22,34 @@ The Last.fm integration is controlled via the `audiocontrol.json` configuration 
 }
 ```
 
+### Another scrobble server
+
+Any server speaking the Last.fm 2.0 API can take Last.fm's place, such as
+hbfm. Set both URLs in `services.lastfm` of `metadata.json`:
+
+```json
+"lastfm": {
+  "enable": true,
+  "api_root": "https://scrobble.example.org/2.0/",
+  "auth_url": "https://scrobble.example.org/api/auth/",
+  "api_key": "",
+  "api_secret": ""
+}
+```
+
+- Both empty or absent means Last.fm.
+- Set both or neither. With one alone, or a value that is not an http(s)
+  URL, Last.fm stays off and the log says why; nothing is sent to Last.fm
+  in its place.
+- Every request goes to that server, including the `track.getInfo` and
+  `artist.getInfo` look-ups used for metadata.
+- A session key is valid only on the server that issued it. The store keeps
+  the API root beside the session, and a session made with another server is
+  not loaded, so after a change the user connects again. Sessions stored
+  before this setting existed count as Last.fm's.
+- `api_key` and `api_secret` must be a key the server issued, or empty for
+  the built-in one.
+
 ## Security
 
 Last.fm credentials are securely stored using AES-GCM encryption in the security store. The path to the security store can be configured in the `audiocontrol.json` file:

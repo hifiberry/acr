@@ -18,6 +18,85 @@ const LASTFM_AUTH_URL: &str = "http://www.last.fm/api/auth/";
 
 const LASTFM_SESSION_KEY_STORE: &str = "lastfm_session_key";
 const LASTFM_USERNAME_STORE: &str = "lastfm_username";
+/// The API root the stored session key was issued by. A session key is valid
+/// only on the server that issued it.
+const LASTFM_SERVER_STORE: &str = "lastfm_server";
+
+/// Where scrobbles, love/unlove and the track and artist look-ups go, and
+/// where the user approves the device.
+///
+/// Last.fm by default. Any server speaking the Last.fm 2.0 API can take its
+/// place by setting `api_root` and `auth_url` in `services.lastfm`; every
+/// request then goes there, look-ups included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrobbleServer {
+    pub api_root: String,
+    pub auth_url: String,
+}
+
+impl Default for ScrobbleServer {
+    fn default() -> Self {
+        ScrobbleServer {
+            api_root: LASTFM_API_ROOT.to_string(),
+            auth_url: LASTFM_AUTH_URL.to_string(),
+        }
+    }
+}
+
+/// Read the scrobble server from the `services.lastfm` section.
+///
+/// Neither URL set (or both empty) means Last.fm. One without the other, a
+/// value that is not a string, or a URL that is not http(s) is an error: the
+/// caller then leaves Last.fm switched off rather than sending the user's
+/// plays somewhere they did not choose.
+pub fn scrobble_server_from_config(section: &serde_json::Value) -> Result<ScrobbleServer, String> {
+    let read = |name: &str| -> Result<Option<String>, String> {
+        match section.get(name) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(v)) => {
+                let v = v.trim();
+                if v.is_empty() {
+                    Ok(None)
+                } else if v.starts_with("https://") || v.starts_with("http://") {
+                    Ok(Some(v.to_string()))
+                } else {
+                    Err(format!("lastfm.{name} must be an http(s) URL, got '{v}'"))
+                }
+            }
+            Some(other) => Err(format!("lastfm.{name} must be a string, got {other}")),
+        }
+    };
+    match (read("api_root")?, read("auth_url")?) {
+        (None, None) => Ok(ScrobbleServer::default()),
+        (Some(api_root), Some(auth_url)) => Ok(ScrobbleServer { api_root, auth_url }),
+        _ => Err("lastfm.api_root and lastfm.auth_url must be set together".to_string()),
+    }
+}
+
+/// Whether a session stored for `stored_root` is usable against `api_root`.
+/// Sessions stored before the server was configurable carry no root and
+/// were issued by Last.fm.
+fn session_belongs_to(stored_root: Option<&str>, api_root: &str) -> bool {
+    stored_root.unwrap_or(LASTFM_API_ROOT) == api_root
+}
+
+/// The configured server, or why the configuration was refused.
+static SCROBBLE_SERVER: Lazy<Mutex<Result<ScrobbleServer, String>>> =
+    Lazy::new(|| Mutex::new(Ok(ScrobbleServer::default())));
+
+/// Set the scrobble server from the `services.lastfm` section. Call before
+/// the client is initialised: a session stored for another server is not
+/// loaded. On an invalid setting every later request fails, so nothing is
+/// sent anywhere until the configuration is fixed.
+pub fn configure_scrobble_server(section: &serde_json::Value) -> Result<ScrobbleServer, String> {
+    let server = scrobble_server_from_config(section);
+    *SCROBBLE_SERVER.lock() = server.clone();
+    server
+}
+
+fn scrobble_server() -> Result<ScrobbleServer, LastfmError> {
+    SCROBBLE_SERVER.lock().clone().map_err(LastfmError::ConfigError)
+}
 
 // Default Last.fm API credentials compiled from secrets.txt at build time
 // These are used as fallbacks if no credentials are provided
@@ -264,6 +343,11 @@ impl LastfmClient {
             ));
         }
 
+        let server = scrobble_server()?;
+        if server.api_root.starts_with("http://") {
+            log::warn!("Last.fm: api_root {} is not https; session keys travel in clear text", server.api_root);
+        }
+
         // Register with rate limiter - 1 request per second is a safe default
         ratelimit::register_service("lastfm", 1000);
 
@@ -289,7 +373,7 @@ impl LastfmClient {
             client_ref.load_credentials_from_store();
         }
 
-        info!("Last.fm client initialized");
+        info!("Last.fm client initialized against {}", server.api_root);
         Ok(())
     }    
     
@@ -330,7 +414,7 @@ impl LastfmClient {
         
         let auth_url = format!(
             "{}?api_key={}&token={}", 
-            LASTFM_AUTH_URL, 
+            scrobble_server()?.auth_url, 
             self.credentials.api_key,
             &token // token is already a String here
         );
@@ -360,6 +444,10 @@ impl LastfmClient {
             // Continue with disconnect even if removal fails
         } else {
             debug!("Successfully removed Last.fm username from security store");
+        }
+
+        if let Err(e) = SecurityStore::remove(LASTFM_SERVER_STORE) {
+            debug!("Error removing Last.fm server from security store: {}", e);
         }
         
         debug!("Last.fm credentials cleared from memory and secure store.");
@@ -542,7 +630,8 @@ impl LastfmClient {
         debug!("Last.fm API call: method={}, params={:?}", method_for_log, log_params);
 
 
-        let request_url = LASTFM_API_ROOT;
+        let server = scrobble_server()?;
+        let request_url = server.api_root.as_str();
         
         // Use POST for all requests, Last.fm API generally accepts this
         let request = self.client.post(request_url);
@@ -589,11 +678,28 @@ impl LastfmClient {
     /// Store credentials to security store
     fn store_credentials_to_store(&self) {
         if let Some(session_key) = &self.credentials.session_key {
+            let server = match scrobble_server() {
+                Ok(server) => server,
+                Err(e) => {
+                    log::warn!("Not storing the Last.fm session: {}", e);
+                    return;
+                }
+            };
+            // The key first, then the server it belongs to. A key stored
+            // without its server would be sent to whatever server the old
+            // marker names on the next start, so it is removed again.
             if let Err(e) = SecurityStore::set(LASTFM_SESSION_KEY_STORE, session_key) {
                 log::warn!("Failed to store Last.fm session key: {}", e);
-            } else {
-                debug!("Stored Last.fm session key in security store");
+                return;
             }
+            if let Err(e) = SecurityStore::set(LASTFM_SERVER_STORE, &server.api_root) {
+                log::warn!("Failed to store Last.fm server, dropping the stored session: {}", e);
+                if let Err(e) = SecurityStore::remove(LASTFM_SESSION_KEY_STORE) {
+                    error!("Could not drop the Last.fm session key stored without its server: {}", e);
+                }
+                return;
+            }
+            debug!("Stored Last.fm session key in security store");
         }
         
         if let Some(username) = &self.credentials.username {
@@ -612,6 +718,18 @@ impl LastfmClient {
             client: lastfm_agent(),
         }
     }    fn load_credentials_from_store(&mut self) {
+        let stored_root = SecurityStore::get(LASTFM_SERVER_STORE).ok();
+        match scrobble_server() {
+            Ok(server) if session_belongs_to(stored_root.as_deref(), &server.api_root) => {}
+            Ok(server) => {
+                info!(
+                    "Last.fm: the stored session was made with another server; connect again to use {}",
+                    server.api_root
+                );
+                return;
+            }
+            Err(_) => return,
+        }
         // Try to get session key from security store
         match SecurityStore::get(LASTFM_SESSION_KEY_STORE) {
             Ok(session_key) => {
@@ -1334,7 +1452,75 @@ impl crate::favourites::FavouriteProvider for LastfmFavouriteProvider {
 
 #[cfg(test)]
 mod tests {
-    use super::cleanup_biography;
+    use super::{cleanup_biography, scrobble_server_from_config, session_belongs_to, ScrobbleServer};
+
+    #[test]
+    fn scrobble_server_defaults_to_lastfm() {
+        let server = scrobble_server_from_config(&serde_json::json!({ "enable": true })).unwrap();
+        assert_eq!(server, ScrobbleServer::default());
+        assert_eq!(server.api_root, "https://ws.audioscrobbler.com/2.0/");
+        assert_eq!(server.auth_url, "http://www.last.fm/api/auth/");
+    }
+
+    #[test]
+    fn scrobble_server_reads_both_urls() {
+        let server = scrobble_server_from_config(&serde_json::json!({
+            "api_root": " https://scrobble.example.org/2.0/ ",
+            "auth_url": "https://scrobble.example.org/api/auth/"
+        }))
+        .unwrap();
+        assert_eq!(server.api_root, "https://scrobble.example.org/2.0/");
+        assert_eq!(server.auth_url, "https://scrobble.example.org/api/auth/");
+    }
+
+    #[test]
+    fn scrobble_server_empty_strings_mean_lastfm() {
+        let server = scrobble_server_from_config(&serde_json::json!({
+            "api_root": "", "auth_url": "  "
+        }))
+        .unwrap();
+        assert_eq!(server, ScrobbleServer::default());
+    }
+
+    #[test]
+    fn scrobble_server_needs_both_urls() {
+        assert!(scrobble_server_from_config(&serde_json::json!({
+            "api_root": "https://scrobble.example.org/2.0/"
+        }))
+        .is_err());
+        assert!(scrobble_server_from_config(&serde_json::json!({
+            "auth_url": "https://scrobble.example.org/api/auth/"
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn scrobble_server_rejects_non_http_urls() {
+        for (root, auth) in [
+            ("scrobble.example.org/2.0/", "https://scrobble.example.org/api/auth/"),
+            ("https://scrobble.example.org/2.0/", "ftp://scrobble.example.org/api/auth/"),
+        ] {
+            assert!(
+                scrobble_server_from_config(&serde_json::json!({ "api_root": root, "auth_url": auth }))
+                    .is_err(),
+                "{root} / {auth}"
+            );
+        }
+        assert!(scrobble_server_from_config(&serde_json::json!({ "api_root": 5, "auth_url": "x" })).is_err());
+    }
+
+    #[test]
+    fn stored_session_belongs_only_to_its_server() {
+        let lastfm = ScrobbleServer::default().api_root;
+        // Sessions stored before the setting existed were made with Last.fm.
+        assert!(session_belongs_to(None, &lastfm));
+        assert!(!session_belongs_to(None, "https://scrobble.example.org/2.0/"));
+        assert!(session_belongs_to(
+            Some("https://scrobble.example.org/2.0/"),
+            "https://scrobble.example.org/2.0/"
+        ));
+        assert!(!session_belongs_to(Some("https://scrobble.example.org/2.0/"), &lastfm));
+    }
 
     #[test]
     fn test_cleanup_biography_removes_lastfm_links() {

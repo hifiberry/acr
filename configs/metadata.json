@@ -75,6 +75,9 @@
         },
         "lastfm": {
             "enable": true,
+            "_server_comment": "api_root and auth_url name the scrobble server: both empty means Last.fm. Any server speaking the Last.fm 2.0 API can take its place, such as hbfm (api_root https://<host>/2.0/, auth_url https://<host>/api/auth/). Set both or neither: with one alone, or a value that is not an http(s) URL, Last.fm stays off and the log says why. Every request goes to that server, the track and artist look-ups included. A session made with one server is not used with another, so after a change the user connects again. The key sent to that server is the api_key/api_secret of the lastfm entry in action_plugins above (empty: the built-in one), not the two fields below, which nothing reads.",
+            "api_root": "",
+            "auth_url": "",
             "api_key": "",
             "api_secret": "",
             "now_playing_enabled": true,

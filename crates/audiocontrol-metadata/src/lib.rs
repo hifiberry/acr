@@ -30,7 +30,7 @@ pub(crate) mod test_support;
 
 use acr_types::config::get_service_config;
 use acr_types::Artist;
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 
 /// Trait for services that can update artist metadata.
 pub trait ArtistUpdater {
@@ -105,6 +105,17 @@ fn initialize_fanarttv(config: &serde_json::Value) {
 // Helper function to initialize Last.fm
 fn initialize_lastfm(config: &serde_json::Value) {
     if let Some(lastfm_config) = get_service_config(config, "lastfm") {
+        // Before the enable check: the scrobble worker starts from its own
+        // action_plugins entry whether or not this section is enabled, and
+        // must find the server this section names, or the refusal.
+        match lastfm::configure_scrobble_server(lastfm_config) {
+            Ok(server) => info!("Last.fm: scrobble server {}", server.api_root),
+            Err(e) => {
+                error!("Last.fm stays off: {}", e);
+                return;
+            }
+        }
+
         // Check if enabled flag exists and is set to true
         let enabled = lastfm_config
             .get("enable")

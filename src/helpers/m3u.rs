@@ -137,7 +137,16 @@ impl M3UParser {
         if lines.is_empty() {
             return Err(M3UError::EmptyPlaylist);
         }
-        
+
+        // Many radio stations publish a PLS playlist instead of an M3U one.
+        let first_line = lines
+            .iter()
+            .map(|l| l.trim_start_matches('\u{feff}').trim())
+            .find(|l| !l.is_empty());
+        if first_line.is_some_and(|l| l.eq_ignore_ascii_case("[playlist]")) {
+            return self.parse_pls(&lines, base_url);
+        }
+
         let mut entries = Vec::new();
         let mut is_extended = false;
         let mut current_extinf: Option<(Option<f64>, Option<String>)> = None;
@@ -208,8 +217,73 @@ impl M3UParser {
         Ok(playlist)
     }
     
+    /// Parse a PLS playlist
+    ///
+    /// Format: a `[playlist]` section with `FileN=`, `TitleN=` and `LengthN=`
+    /// keys, numbered from 1. Entries are returned in the order of N; keys are
+    /// matched case-insensitively and a `LengthN` of -1 means unknown.
+    fn parse_pls(&self, lines: &[String], base_url: Option<&str>) -> Result<M3UPlaylist, M3UError> {
+        use std::collections::BTreeMap;
+
+        let mut files: BTreeMap<u32, M3UEntry> = BTreeMap::new();
+        let mut titles: BTreeMap<u32, String> = BTreeMap::new();
+        let mut lengths: BTreeMap<u32, f64> = BTreeMap::new();
+
+        for line in lines {
+            let trimmed = line.trim_start_matches('\u{feff}').trim();
+            let Some((key, value)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim();
+            let numbered = |prefix: &str| key.strip_prefix(prefix).and_then(|n| n.parse::<u32>().ok());
+
+            if let Some(n) = numbered("file") {
+                if !value.is_empty() {
+                    files.insert(n, M3UEntry {
+                        url: self.resolve_url(value, base_url),
+                        title: None,
+                        duration: None,
+                        info: None,
+                    });
+                }
+            } else if let Some(n) = numbered("title") {
+                if !value.is_empty() {
+                    titles.insert(n, value.to_string());
+                }
+            } else if let Some(n) = numbered("length") {
+                if let Ok(length) = value.parse::<f64>() {
+                    if length >= 0.0 {
+                        lengths.insert(n, length);
+                    }
+                }
+            }
+        }
+
+        let entries: Vec<M3UEntry> = files
+            .into_iter()
+            .map(|(n, mut entry)| {
+                entry.title = titles.remove(&n);
+                entry.duration = lengths.remove(&n);
+                entry
+            })
+            .collect();
+
+        if entries.is_empty() {
+            return Err(M3UError::EmptyPlaylist);
+        }
+
+        info!("Successfully parsed PLS playlist with {} entries", entries.len());
+
+        Ok(M3UPlaylist {
+            count: entries.len(),
+            entries,
+            is_extended: false,
+        })
+    }
+
     /// Parse an #EXTINF directive
-    /// 
+    ///
     /// Format: #EXTINF:duration,title
     /// 
     /// # Arguments
@@ -338,6 +412,46 @@ mod tests {
         assert_eq!(playlist.count, 1);
         assert_eq!(playlist.entries[0].url, "http://radio.example/a.mp3");
         assert_eq!(playlist.entries[0].title.as_deref(), Some("Title"));
+    }
+
+    #[test]
+    fn a_pls_playlist_yields_its_files_in_order() {
+        let parser = M3UParser::new();
+        let content = "[playlist]\r\nNumberOfEntries=2\r\n\
+            File2=http://listen.radio.example/b.mp3\r\nTitle2=Second\r\nLength2=-1\r\n\
+            File1=https://listen.radio.example/a.mp3\r\nTitle1=First\r\nLength1=-1\r\n\
+            Version=2\r\n";
+
+        let playlist = parser.parse_content(content, None).unwrap();
+
+        assert_eq!(playlist.count, 2);
+        assert!(!playlist.is_extended);
+        assert_eq!(playlist.entries[0].url, "https://listen.radio.example/a.mp3");
+        assert_eq!(playlist.entries[0].title.as_deref(), Some("First"));
+        assert_eq!(playlist.entries[0].duration, None);
+        assert_eq!(playlist.entries[1].url, "http://listen.radio.example/b.mp3");
+    }
+
+    #[test]
+    fn a_pls_playlist_is_read_case_insensitively_and_resolves_relative_files() {
+        let parser = M3UParser::new();
+        let content = "\u{feff}[Playlist]\nfile1=stream.aac\nlength1=300\n";
+
+        let playlist = parser
+            .parse_content(content, Some("http://radio.example/lists/station.pls"))
+            .unwrap();
+
+        assert_eq!(playlist.count, 1);
+        assert_eq!(playlist.entries[0].url, "http://radio.example/lists/stream.aac");
+        assert_eq!(playlist.entries[0].duration, Some(300.0));
+    }
+
+    #[test]
+    fn a_pls_playlist_without_files_is_empty() {
+        let parser = M3UParser::new();
+        let result = parser.parse_content("[playlist]\nNumberOfEntries=0\nVersion=2\n", None);
+
+        assert!(matches!(result, Err(M3UError::EmptyPlaylist)));
     }
 
     #[test]

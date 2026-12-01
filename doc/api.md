@@ -3020,7 +3020,7 @@ The M3U Playlist API provides functionality to parse and extract URLs from M3U p
 
 **Features:**
 - HTTP download of remote M3U playlists with configurable timeout
-- Parsing of both simple and extended M3U formats
+- Parsing of both simple and extended M3U formats, and of PLS playlists (`[playlist]` with `FileN`/`TitleN`/`LengthN`)
 - Extraction of track metadata (title, duration) from extended format
 - URL validation and absolute URL resolution
 - Support for live streams (duration -1 converted to null)
@@ -3035,7 +3035,7 @@ Parse an M3U playlist from a remote URL and return the contained URLs with metad
   ```json
   {
     "url": "http://example.com/playlist.m3u",
-    "timeout": 30
+    "timeout_seconds": 30
   }
   ```
 

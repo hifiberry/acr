@@ -1,3 +1,16 @@
+hifiberry-audiocontrol (0.26.0) trixie; urgency=medium
+
+  * The playlist parser (POST /api/m3u/parse) reads PLS playlists as well
+    as M3U. Many radio stations publish a .pls file, which used to be
+    returned as a list of its raw lines.
+  * Last.fm: scrobbles, love/unlove, the look-ups and the device approval
+    can go to any server speaking the Last.fm 2.0 API, set with api_root
+    and auth_url under services.lastfm. Both empty means Last.fm. A
+    half-set or malformed setting leaves scrobbling off, and a session
+    made with another server is not loaded.
+
+ -- HiFiBerry <support@hifiberry.com>  Tue, 01 Dec 2026 13:23:36 +0000
+
 hifiberry-audiocontrol (0.25.0) trixie; urgency=medium
 
   * Albums that share a name are all kept. The MPD and LMS libraries stored

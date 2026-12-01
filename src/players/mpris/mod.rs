@@ -7,7 +7,7 @@ use crate::helpers::mpris::{
     retrieve_mpris_metadata, extract_song_from_mpris_metadata, create_connection,
     create_player_proxy, get_string_property, get_bool_property,
     get_i64_property, send_player_method, send_player_method_with_args,
-    set_player_property, bool_to_dbus_variant, player_exists, BusType
+    set_player_property, bool_to_dbus_variant, player_exists, name_has_owner, BusType
 };
 use crate::helpers::mpris_artwork::{ArtworkResolver, ImageCacheArtworkStore};
 use config::{BusPreference, MprisConfig};
@@ -95,11 +95,17 @@ struct Inner {
     /// Held for a whole poll, so the poll thread and a command's follow-up
     /// poll cannot interleave and publish a stale state last.
     poll_lock: Mutex<()>,
+    /// One connection per bus, opened once and kept. Every connection that
+    /// comes and goes makes the bus send NameOwnerChanged to each client
+    /// watching for it; opening one per poll did that twice a second.
+    connections: Mutex<Vec<(BusType, Connection)>>,
 }
 
 impl Inner {
-    /// A connection on which the player is present, or `None`.
-    fn connect(&self) -> Option<Connection> {
+    /// Run `f` on a connection to the bus the player is on; `None` if it is
+    /// not on any bus. The connection is reused across calls and dropped
+    /// (to be opened again next time) once the bus stops answering on it.
+    fn with_connection<R>(&self, f: impl FnOnce(&Connection) -> R) -> Option<R> {
         let candidates = match self.config.bus {
             BusPreference::System => vec![BusType::System],
             BusPreference::Session => vec![BusType::Session],
@@ -108,11 +114,32 @@ impl Inner {
                 None => vec![BusType::Session, BusType::System],
             },
         };
+        let mut connections = self.connections.lock();
         for bus in candidates {
-            let Ok(conn) = create_connection(bus.clone()) else { continue };
-            if player_exists(&conn, &self.config.bus_name) {
-                *self.bus_type.write() = Some(bus);
-                return Some(conn);
+            let index = match connections.iter().position(|(b, _)| *b == bus) {
+                Some(index) => index,
+                None => match create_connection(bus.clone()) {
+                    Ok(conn) => {
+                        connections.push((bus.clone(), conn));
+                        connections.len() - 1
+                    }
+                    Err(e) => {
+                        debug!("MPRIS {}: cannot connect to the {} bus: {}", self.config.bus_name, bus, e);
+                        continue;
+                    }
+                },
+            };
+            match name_has_owner(&connections[index].1, &self.config.bus_name) {
+                Ok(true) => {
+                    *self.bus_type.write() = Some(bus);
+                    return Some(f(&connections[index].1));
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    debug!("MPRIS {}: {} bus connection lost ({}), reconnecting next time",
+                           self.config.bus_name, bus, e);
+                    connections.remove(index);
+                }
             }
         }
         // Not (or no longer) there: in auto mode, search both buses next time.
@@ -134,7 +161,7 @@ impl Inner {
     fn poll_once(&self) {
         let _poll = self.poll_lock.lock();
         let prev_flags = *self.flags.read();
-        let snap = self.connect().and_then(|conn| read_snapshot(&conn, &self.config.bus_name));
+        let snap = self.with_connection(|conn| read_snapshot(conn, &self.config.bus_name)).flatten();
         if snap.as_ref().is_some_and(skip_poll) {
             debug!("MPRIS {}: PlaybackStatus unreadable, skipping this poll", self.config.bus_name);
             return;
@@ -267,6 +294,7 @@ impl MprisPlayerController {
             artwork,
             current_state: RwLock::new(PlayerState::new()),
             poll_lock: Mutex::new(()),
+            connections: Mutex::new(Vec::new()),
         };
         let initial = inner.capabilities_for(&MprisFlags::default());
         inner.base.set_capabilities(initial, false);
@@ -386,60 +414,65 @@ impl PlayerController for MprisPlayerController {
 
     fn get_position(&self) -> Option<f64> {
         // Position moves continuously, so ask the player rather than the last poll.
-        let conn = self.inner.connect()?;
-        let proxy = create_player_proxy(&conn, &self.inner.config.bus_name);
-        get_i64_property(&proxy, PLAYER_INTERFACE, "Position").map(|us| us as f64 / 1_000_000.0)
+        self.inner.with_connection(|conn| {
+            let proxy = create_player_proxy(conn, &self.inner.config.bus_name);
+            get_i64_property(&proxy, PLAYER_INTERFACE, "Position").map(|us| us as f64 / 1_000_000.0)
+        }).flatten()
     }
 
     fn send_command(&self, command: PlayerCommand) -> bool {
         info!("Sending command to MPRIS player: {}", command);
-        let Some(conn) = self.inner.connect() else {
-            error!("MPRIS player {} is not on the bus", self.inner.config.bus_name);
-            return false;
-        };
-        let proxy = create_player_proxy(&conn, &self.inner.config.bus_name);
-
-        let result = match command {
-            PlayerCommand::Play => send_player_method(&proxy, "Play"),
-            PlayerCommand::Pause => send_player_method(&proxy, "Pause"),
-            PlayerCommand::PlayPause => send_player_method(&proxy, "PlayPause"),
-            PlayerCommand::Stop => send_player_method(&proxy, "Stop"),
-            PlayerCommand::Next => send_player_method(&proxy, "Next"),
-            PlayerCommand::Previous => send_player_method(&proxy, "Previous"),
-            PlayerCommand::Seek(offset) => {
-                if !self.get_capabilities().has_capability(PlayerCapability::Seek) {
-                    warn!("MPRIS player {} cannot seek", self.inner.config.bus_name);
-                    return false;
+        let bus_name = &self.inner.config.bus_name;
+        // `None` inside: the command is not one this player can take.
+        let sent = self.inner.with_connection(|conn| {
+            let proxy = create_player_proxy(conn, bus_name);
+            Some(match command {
+                PlayerCommand::Play => send_player_method(&proxy, "Play"),
+                PlayerCommand::Pause => send_player_method(&proxy, "Pause"),
+                PlayerCommand::PlayPause => send_player_method(&proxy, "PlayPause"),
+                PlayerCommand::Stop => send_player_method(&proxy, "Stop"),
+                PlayerCommand::Next => send_player_method(&proxy, "Next"),
+                PlayerCommand::Previous => send_player_method(&proxy, "Previous"),
+                PlayerCommand::Seek(offset) => {
+                    if !self.get_capabilities().has_capability(PlayerCapability::Seek) {
+                        warn!("MPRIS player {} cannot seek", bus_name);
+                        return None;
+                    }
+                    // MPRIS seek expects microseconds as i64
+                    let microseconds = (offset * 1_000_000.0) as i64;
+                    send_player_method_with_args(&proxy, "Seek", (microseconds,))
+                },
+                PlayerCommand::SetRandom(enabled) => {
+                    set_player_property(&proxy, "Shuffle", bool_to_dbus_variant(enabled).0)
+                },
+                PlayerCommand::SetLoopMode(mode) => {
+                    let loop_status_str = match mode {
+                        LoopMode::None => "None",
+                        LoopMode::Track => "Track",
+                        LoopMode::Playlist => "Playlist",
+                    };
+                    set_player_property(&proxy, "LoopStatus", loop_status_str)
+                },
+                _ => {
+                    warn!("Command not supported by MPRIS: {}", command);
+                    return None;
                 }
-                // MPRIS seek expects microseconds as i64
-                let microseconds = (offset * 1_000_000.0) as i64;
-                send_player_method_with_args(&proxy, "Seek", (microseconds,))
-            },
-            PlayerCommand::SetRandom(enabled) => {
-                set_player_property(&proxy, "Shuffle", bool_to_dbus_variant(enabled).0)
-            },
-            PlayerCommand::SetLoopMode(mode) => {
-                let loop_status_str = match mode {
-                    LoopMode::None => "None",
-                    LoopMode::Track => "Track",
-                    LoopMode::Playlist => "Playlist",
-                };
-                set_player_property(&proxy, "LoopStatus", loop_status_str)
-            },
-            _ => {
-                warn!("Command not supported by MPRIS: {}", command);
-                return false;
-            }
-        };
+            })
+        });
 
-        match result {
-            Ok(()) => {
+        match sent {
+            None => {
+                error!("MPRIS player {} is not on the bus", bus_name);
+                false
+            }
+            Some(None) => false,
+            Some(Some(Ok(()))) => {
                 info!("Successfully sent command {} to MPRIS player", command);
                 // Reflect the effect without waiting for the next poll
                 self.inner.poll_once();
                 true
             }
-            Err(e) => {
+            Some(Some(Err(e))) => {
                 error!("Failed to send command {} to MPRIS player: {}", command, e);
                 false
             }
@@ -452,7 +485,7 @@ impl PlayerController for MprisPlayerController {
 
     fn start(&self) -> bool {
         info!("Starting MPRIS player controller for {}", self.inner.config.bus_name);
-        if self.inner.connect().is_none() {
+        if self.inner.with_connection(|_| ()).is_none() {
             info!("MPRIS player {} is not on the bus yet; it will be picked up when it appears",
                   self.inner.config.bus_name);
         }

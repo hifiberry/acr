@@ -341,11 +341,15 @@ pub fn get_f64_property(proxy: &Proxy<'_, &Connection>, interface: &str, propert
 
 /// Check if a player exists on the bus
 pub fn player_exists(conn: &Connection, bus_name: &str) -> bool {
+    name_has_owner(conn, bus_name).unwrap_or(false)
+}
+
+/// Ask the bus whether `bus_name` has an owner. An error means the bus could
+/// not be asked at all, e.g. because the connection to it is gone.
+pub fn name_has_owner(conn: &Connection, bus_name: &str) -> Result<bool, dbus::Error> {
     let proxy = Proxy::new("org.freedesktop.DBus", "/org/freedesktop/DBus", Duration::from_millis(1000), conn);
-    
     proxy.method_call::<(bool,), _, _, _>("org.freedesktop.DBus", "NameHasOwner", (bus_name,))
         .map(|(exists,)| exists)
-        .unwrap_or(false)
 }
 
 /// Find a specific player by name or return the first available player

@@ -540,15 +540,20 @@ impl PlayerController for RAATPlayerController {
             PlayerCommand::Next => "next",
             PlayerCommand::Previous => "previous",
             PlayerCommand::Seek(position) => return self.send_seek_command(position),
+            // RAAT can only toggle loop and shuffle, so a requested state
+            // becomes the toggles that lead there from the current one.
             PlayerCommand::SetLoopMode(mode) => {
-                match mode {
-                    LoopMode::None => "loop_off",
-                    LoopMode::Track => "loop_track",
-                    LoopMode::Playlist => "loop_playlist",
+                let steps = loop_toggles(self.get_loop_mode(), mode);
+                if steps == 0 {
+                    return true;
                 }
+                return self.write_to_control_pipe(&vec!["toggleloop"; steps].join("\n"));
             },
             PlayerCommand::SetRandom(enabled) => {
-                if enabled { "shuffle_on" } else { "shuffle_off" }
+                if self.get_shuffle() == enabled {
+                    return true;
+                }
+                "toggleshuffle"
             },
             PlayerCommand::Kill => "kill",
             PlayerCommand::QueueTracks { .. } => {
@@ -639,6 +644,19 @@ impl PlayerController for RAATPlayerController {
     }
 }
 
+/// Number of `toggleloop` presses to get from one loop mode to another.
+/// Roon cycles disabled -> loop (playlist) -> loopone (track) -> disabled.
+fn loop_toggles(from: LoopMode, to: LoopMode) -> usize {
+    fn position(mode: LoopMode) -> usize {
+        match mode {
+            LoopMode::None => 0,
+            LoopMode::Playlist => 1,
+            LoopMode::Track => 2,
+        }
+    }
+    (position(to) + 3 - position(from)) % 3
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,6 +668,16 @@ mod tests {
             false,
             None,
         )
+    }
+
+    #[test]
+    fn loop_toggles_follow_roons_cycle() {
+        assert_eq!(loop_toggles(LoopMode::None, LoopMode::None), 0);
+        assert_eq!(loop_toggles(LoopMode::None, LoopMode::Playlist), 1);
+        assert_eq!(loop_toggles(LoopMode::None, LoopMode::Track), 2);
+        assert_eq!(loop_toggles(LoopMode::Playlist, LoopMode::Track), 1);
+        assert_eq!(loop_toggles(LoopMode::Playlist, LoopMode::None), 2);
+        assert_eq!(loop_toggles(LoopMode::Track, LoopMode::None), 1);
     }
 
     fn song(title: &str, artist: &str) -> Song {

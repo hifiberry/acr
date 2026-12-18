@@ -291,10 +291,11 @@ impl MetadataPipeReader {
                     player_metadata.insert("loop".to_string(), Value::String(loop_mode_str.to_string()));
                     
                     // Convert string to LoopMode enum and set in the Player struct
+                    // Roon sends "disabled", "loop" or "loopone"
                     let loop_mode = match loop_mode_str.to_lowercase().as_str() {
-                        "no" | "none" | "off" => LoopMode::None,
-                        "song" | "track" | "one" => LoopMode::Track,
-                        "playlist" | "all" => LoopMode::Playlist,
+                        "disabled" | "no" | "none" | "off" => LoopMode::None,
+                        "loopone" | "song" | "track" | "one" => LoopMode::Track,
+                        "loop" | "playlist" | "all" => LoopMode::Playlist,
                         _ => LoopMode::None, // Default to None for unrecognized values
                     };
                     player.loop_mode = loop_mode;
@@ -386,4 +387,22 @@ impl MetadataPipeReader {
         }
     }
 
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loop_mode_of(roon_value: &str) -> LoopMode {
+        let line = format!(r#"{{"state":"playing","loop":"{}","shuffle":false,"now_playing":{{"title":"t"}}}}"#, roon_value);
+        let (_, player, _, _) = MetadataPipeReader::parse_line(&line).expect("line parses");
+        player.loop_mode
+    }
+
+    /// RAAT documents the status "loop" field as "disabled" | "loop" | "loopone".
+    #[test]
+    fn roon_loop_values_map_to_loop_modes() {
+        assert_eq!(loop_mode_of("disabled"), LoopMode::None);
+        assert_eq!(loop_mode_of("loop"), LoopMode::Playlist);
+        assert_eq!(loop_mode_of("loopone"), LoopMode::Track);
+    }
 }

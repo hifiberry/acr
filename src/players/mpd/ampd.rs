@@ -380,11 +380,17 @@ impl AmpdLibrary {
     }
 
     /// As tagged, sorted.
-    pub fn genres(&self) -> Vec<String> {
-        let mut genres: Vec<String> =
-            or_empty("genres", self.get::<Genres>("/genres", &[]).map(|g| g.genres.into_iter().map(|g| g.name).collect()));
+    pub fn list_genres(&self) -> Result<Vec<String>, LibraryError> {
+        let mut genres: Vec<String> = self.get::<Genres>("/genres", &[])?.genres.into_iter().map(|g| g.name).collect();
         genres.sort_unstable();
-        genres
+        Ok(genres)
+    }
+
+    pub fn genres(&self) -> Vec<String> {
+        self.list_genres().unwrap_or_else(|e| {
+            warn!("ampd: cannot read genres: {}", e);
+            Vec::new()
+        })
     }
 
     /// Albums with any genre that is `genre` after the cleanup.

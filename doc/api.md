@@ -157,9 +157,9 @@ proxy's prefix — therefore produces a value that is wrong for a client reached
 directly, whatever the rewrite does on the way out. Senders should supply
 either an absolute URL or a path in audiocontrol's own internal form.
 
-Because their bodies depend on the request header, the two library list
-responses — `/api/library/<player>/albums` and `/api/library/<player>/artists` —
-carry `Vary: X-Forwarded-Prefix`, and their `ETag`s, along with the
+Because their bodies depend on the request header, the library list responses —
+`/api/library/<player>/albums`, `/artists`, `/categories` and
+`/albums/by-category/<category>` — carry `Vary: X-Forwarded-Prefix`, and their `ETag`s, along with the
 `library_version` those endpoints and `/api/library/<player>` report, vary with
 the prefix as well as with the library's contents. The remaining
 prefix-dependent responses (`now-playing`, `library/<player>` and the 200 and
@@ -171,7 +171,7 @@ enrichment batch names, not a validator, and a prefixed one would match nothing
 the library holds -
 `album/by-id`, `artist/by-id`,
 `artist/by-name`, `artist/by-mbid`, `albums/by-artist`, `albums/by-artist-id`,
-`albums/by-genre`, `albums/by-category`) return a plain JSON body with neither
+`albums/by-genre`) return a plain JSON body with neither
 header; a shared cache in front of
 audiocontrol must not be keyed on URL alone for those.
 
@@ -1903,6 +1903,14 @@ The version moves whenever the library's contents change, including the
 background genre and metadata updates that continue for a while after a scan -
 so during that window a conditional request will usually still return a full
 response. That is the library genuinely changing, not the validator failing.
+
+The categories of an album also depend on the genre configuration. A change to
+that changes the `ETag` of this list, of `/categories` and of
+`/albums/by-category/<category>` as well, but not the `library_version`.
+
+These lists, and the one of all artists, are kept compressed until then. A
+client that sends `Accept-Encoding: gzip` gets them as they are kept, with
+`Content-Encoding: gzip`; any other gets plain JSON.
 
 **A player whose backend does not track changes sends no `ETag`.** MPD does;
 LMS does not. A client must treat the header's absence as "cannot revalidate"

@@ -921,6 +921,11 @@ pub trait LibraryInterface {
         genres
     }
 
+    /// The same, or why they cannot be read.
+    fn list_album_genres(&self) -> Result<Vec<String>, LibraryError> {
+        Ok(self.get_raw_album_genres())
+    }
+
     /// Get all unique raw genres from artist metadata, sorted alphabetically (no cleanup applied)
     fn get_raw_artist_genres(&self) -> Vec<String> {
         let mut seen = std::collections::HashSet::new();
@@ -993,19 +998,25 @@ pub trait LibraryInterface {
     ///
     /// Categories are only genres that have an explicit mapping configured.
     /// Genres without a mapping are excluded — use get_genres() for all cleaned genres.
-    fn get_categories(&self) -> Vec<String> {
-        crate::helpers::genre_cleanup::map_to_categories_global(self.get_raw_genres())
+    ///
+    /// The answer is kept by the web server, so as with `list_albums` a failure
+    /// must not pass for an empty list.
+    fn get_categories(&self) -> Result<Vec<String>, LibraryError> {
+        let artists = self.list_artists()?.into_iter().filter_map(|(artist, _)| artist.metadata);
+        let genres: std::collections::BTreeSet<String> =
+            self.list_album_genres()?.into_iter().chain(artists.flat_map(|meta| meta.genres)).collect();
+        Ok(crate::helpers::genre_cleanup::map_to_categories_global(genres.into_iter().collect()))
     }
 
     /// Get albums filtered by category (case-insensitive, explicit mappings only).
     /// Checks both album-level genre tags and artist metadata genres.
-    fn get_albums_by_category(&self, category: &str) -> Vec<Album> {
+    fn get_albums_by_category(&self, category: &str) -> Result<Vec<Album>, LibraryError> {
         let cat_lower = category.to_lowercase();
 
         // Build a set of artist names whose metadata genres include this category
-        let artist_matches: std::collections::HashSet<String> = self.get_artists()
+        let artist_matches: std::collections::HashSet<String> = self.list_artists()?
             .into_iter()
-            .filter(|a| {
+            .filter(|(a, _)| {
                 a.metadata.as_ref()
                     .map(|m| {
                         let cats = crate::helpers::genre_cleanup::map_to_categories_global(m.genres.clone());
@@ -1013,10 +1024,10 @@ pub trait LibraryInterface {
                     })
                     .unwrap_or(false)
             })
-            .map(|a| a.name.to_lowercase())
+            .map(|(a, _)| a.name.to_lowercase())
             .collect();
 
-        self.get_albums()
+        Ok(self.list_albums()?
             .into_iter()
             .filter(|a| {
                 // Check album-level genre tags first
@@ -1028,7 +1039,7 @@ pub trait LibraryInterface {
                 let artists = a.artists.lock();
                 artists.iter().any(|name| artist_matches.contains(&name.to_lowercase()))
             })
-            .collect()
+            .collect())
     }
 
     /// Get artists filtered by category via their metadata (case-insensitive, explicit mappings only)

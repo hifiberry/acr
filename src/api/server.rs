@@ -334,7 +334,8 @@ pub async fn start_rocket_server(
     let mut rocket_builder = rocket::custom(config)
         .mount(API_PREFIX, api_routes()) // Use API_PREFIX here when mounting general api routes
         .manage(controller)
-        .manage(ws_manager); // Add WebSocket manager as managed state
+        .manage(ws_manager) // Add WebSocket manager as managed state
+        .manage(crate::api::listcache::ListCache::default());
 
     for (mount, routes) in daemon_route_groups(config_json) {
         rocket_builder = rocket_builder.mount(format!("{}{}", API_PREFIX, mount), routes);

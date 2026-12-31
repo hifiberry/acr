@@ -1512,6 +1512,13 @@ impl LibraryInterface for MPDLibrary {
         self.get_artists().into_iter().find(|artist| &artist.id == id)
     }
 
+    fn list_album_genres(&self) -> Result<Vec<String>, LibraryError> {
+        match self.ampd() {
+            Some(ampd) => ampd.list_genres(),
+            None => Ok(self.get_raw_album_genres()),
+        }
+    }
+
     fn get_raw_album_genres(&self) -> Vec<String> {
         if let Some(ampd) = self.ampd() {
             return ampd.genres();
@@ -2805,6 +2812,20 @@ mod tests {
         let library = library_at(&crate::players::mpd::ampd::tests::stranger("HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n"));
         assert!(library.refresh_library().is_err(), "there is no MPD here");
         assert!(library.ampd().is_none());
+    }
+
+    /// The web server keeps these answers until the library changes.
+    #[test]
+    fn genre_lists_that_cannot_be_read_are_errors() {
+        let (address, _) = crate::players::mpd::ampd::tests::stand_in();
+        let library = library_at(&address);
+        library.refresh_library().unwrap();
+        assert!(library.get_categories().is_ok());
+        assert!(library.get_albums_by_category("Rock").is_ok());
+        let away = library.ampd().unwrap().at(&format!("http://127.0.0.1:{}", dead_port()));
+        *library.ampd.write() = Some(away);
+        assert!(library.get_categories().is_err());
+        assert!(library.get_albums_by_category("Rock").is_err());
     }
 
     #[test]

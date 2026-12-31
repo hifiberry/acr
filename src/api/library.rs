@@ -286,6 +286,19 @@ struct AlbumDTO {
     album_artist: Option<String>,
 }
 
+fn albums_response(player_name: &str, albums: Vec<Album>, forwarded_prefix: Option<&str>) -> AlbumsDTOResponse {
+    let albums: Vec<AlbumDTO> =
+        albums.into_iter().map(|album| create_album_dto(album, false, forwarded_prefix)).collect();
+    AlbumsDTOResponse { player_name: player_name.to_string(), count: albums.len(), albums }
+}
+
+/// The token of a list with categories: they also depend on the genre
+/// configuration, which can change while the library stays as it is.
+fn with_categories(version: Option<String>) -> Option<String> {
+    let tag = crate::helpers::genre_cleanup::genre_config_tag();
+    version.map(|v| if tag.is_empty() { v } else { format!("{v}-{tag}") })
+}
+
 /// Creates an AlbumDTO from an Album with optional track inclusion.
 ///
 /// `forwarded_prefix` is required rather than optional-by-omission: a handler
@@ -463,7 +476,7 @@ pub fn get_library_info(
 #[get("/library/<player_name>/albums")]
 pub fn get_player_albums(
     player_name: &str,
-    if_none_match: crate::api::imageresponse::IfNoneMatch<'_>,
+    lists: crate::api::listcache::Lists<'_>,
     forwarded_prefix: crate::api::urlprefix::ForwardedPrefix,
     controller: &State<Arc<AudioController>>
 ) -> Result<crate::api::validated::Validated<AlbumsDTOResponse>, Custom<String>> {
@@ -491,50 +504,17 @@ pub fn get_player_albums(
                 // hold different representations of this one URL, and a
                 // validator naming only the library's contents would let one
                 // of them get a 304 for the other's body.
-                let version = crate::api::urlprefix::prefixed_library_version(
-                    library.library_version(),
-                    forwarded_prefix.as_deref(),
-                );
+                let prefix = forwarded_prefix.as_deref();
+                let version = crate::api::urlprefix::prefixed_library_version(library.library_version(), prefix);
 
-                // Fast path: if the client's token already matches this
-                // version, return the 304 right here, before touching any
-                // data. Skipping straight past `get_albums()` and the DTO
-                // build is the whole point - on the test library that build
-                // costs ~0.37s on a Pi to send a few hundred bytes on a hit.
-                // This is safe, not just faster: `version` was just read
-                // above, before any data access, per the ordering rationale
-                // there, and a match here means the client's token equals a
-                // version read moments ago with no data access in between -
-                // there is nothing that could have changed in that gap for
-                // this to be wrong about.
-                if let Some(not_modified) = crate::api::validated::not_modified(
-                    "albums",
-                    &version,
-                    if_none_match.0,
-                ) {
-                    return Ok(not_modified);
-                }
-
-                // Get all albums
-                let albums = library.list_albums().map_err(unreadable)?;
-
-                // Convert albums to DTOs without including tracks
-                let album_dtos = albums.into_iter()
-                    .map(|album| create_album_dto(album, false, forwarded_prefix.as_deref()))
-                    .collect::<Vec<AlbumDTO>>();
-
-                let response = AlbumsDTOResponse {
-                    player_name: player_name.to_string(),
-                    count: album_dtos.len(),
-                    albums: album_dtos,
-                };
-
-                return Ok(crate::api::validated::validated(
-                    response,
-                    "albums",
-                    version,
-                    if_none_match.0,
-                ));
+                // If the client's token already matches, or the list was built
+                // before at this version, no data is touched. Skipping straight
+                // past `list_albums()` and the DTO build is the whole point -
+                // on the test library that build costs ~0.37s on a Pi.
+                return lists.answer("albums", &[player_name, prefix.unwrap_or("")], with_categories(version), || {
+                    let albums = library.list_albums().map_err(unreadable)?;
+                    Ok(albums_response(player_name, albums, prefix))
+                });
             } else {
                 // Player exists but doesn't have a library
                 return Err(Custom(
@@ -556,7 +536,7 @@ pub fn get_player_albums(
 #[get("/library/<player_name>/artists")]
 pub fn get_player_artists(
     player_name: &str,
-    if_none_match: crate::api::imageresponse::IfNoneMatch<'_>,
+    lists: crate::api::listcache::Lists<'_>,
     forwarded_prefix: crate::api::urlprefix::ForwardedPrefix,
     controller: &State<Arc<AudioController>>
 ) -> Result<crate::api::validated::Validated<serde_json::Value>, Custom<String>> {
@@ -579,72 +559,50 @@ pub fn get_player_artists(
                 // call in get_player_albums for why a validator built from
                 // library state alone would serve one client's body to
                 // another on a different route.
-                let version = crate::api::urlprefix::prefixed_library_version(
-                    library.library_version(),
-                    forwarded_prefix.as_deref(),
-                );
+                let prefix = forwarded_prefix.as_deref();
+                let version = crate::api::urlprefix::prefixed_library_version(library.library_version(), prefix);
 
-                // Fast path: if the client's token already matches this
-                // version, return the 304 right here, before touching any
-                // data - skipping `get_artists()`, the sort, and the
-                // per-artist album count below. See the comment on the same
-                // fast path in `get_player_albums` for why this cannot turn
-                // real content into a false 304: `version` was just read
-                // above, before any data access, and a match here means the
-                // client's token equals that just-read version, with nothing
-                // in between that could have changed it.
-                if let Some(not_modified) = crate::api::validated::not_modified(
-                    "artists",
-                    &version,
-                    if_none_match.0,
-                ) {
-                    return Ok(not_modified);
-                }
+                // As in get_player_albums: no data is touched for a list that
+                // the client or the cache has at this version.
+                return lists.answer("artists", &[player_name, prefix.unwrap_or("")], version, || {
+                    // Get all artists
+                    let mut artists = library.list_artists().map_err(unreadable)?;
 
-                // Get all artists
-                let mut artists = library.list_artists().map_err(unreadable)?;
+                    // Sort artists by name
+                    artists.sort_by_cached_key(|(artist, _)| artist.name.to_lowercase());
 
-                // Sort artists by name
-                artists.sort_by_cached_key(|(artist, _)| artist.name.to_lowercase());
+                    // Create a custom JSON response with only the required fields
+                    let mut artists_json = Vec::with_capacity(artists.len());
 
-                // Create a custom JSON response with only the required fields
-                let mut artists_json = Vec::with_capacity(artists.len());
+                    for (artist, album_count) in &artists {
+                        // Extract all thumbnail URLs from metadata if available
+                        let thumb_urls = artist.metadata.as_ref()
+                            .map(|meta| meta.thumb_url.clone())
+                            .unwrap_or_default();
 
-                for (artist, album_count) in &artists {
-                    // Extract all thumbnail URLs from metadata if available
-                    let thumb_urls = artist.metadata.as_ref()
-                        .map(|meta| meta.thumb_url.clone())
-                        .unwrap_or_default();
+                        // Create a struct with fields in the specific order
+                        let artist_data = ArtistCustomResponse::new(
+                            artist.name.clone(),
+                            artist.id.to_string(),
+                            artist.is_multi,
+                            *album_count,
+                            thumb_urls,
+                            prefix,
+                        );
 
-                    // Create a struct with fields in the specific order
-                    let artist_data = ArtistCustomResponse::new(
-                        artist.name.clone(),
-                        artist.id.to_string(),
-                        artist.is_multi,
-                        *album_count,
-                        thumb_urls,
-                        forwarded_prefix.as_deref(),
-                    );
-
-                    // Convert to serde_json::Value to include in the response
-                    if let Ok(json_value) = serde_json::to_value(artist_data) {
-                        artists_json.push(json_value);
+                        // Convert to serde_json::Value to include in the response
+                        if let Ok(json_value) = serde_json::to_value(artist_data) {
+                            artists_json.push(json_value);
+                        }
                     }
-                }
 
-                // Build the final response
-                let response = serde_json::json!({
-                    "player_name": player_name,
-                    "count": artists.len(),
-                    "artists": artists_json
+                    // Build the final response
+                    Ok(serde_json::json!({
+                        "player_name": player_name,
+                        "count": artists.len(),
+                        "artists": artists_json
+                    }))
                 });
-
-                return Ok(crate::api::validated::validated(
-                    response,
-                    "artists",
-                    version,
-                    if_none_match.0,
-                ));
             } else {
                 // Player exists but doesn't have a library
                 return Err(Custom(
@@ -947,20 +905,24 @@ pub fn get_albums_by_genre(
 #[get("/library/<player_name>/categories")]
 pub fn get_library_categories(
     player_name: &str,
+    lists: crate::api::listcache::Lists<'_>,
     controller: &State<Arc<AudioController>>
-) -> Result<Json<CategoriesResponse>, Custom<String>> {
+) -> Result<crate::api::validated::Validated<CategoriesResponse>, Custom<String>> {
     let controllers = controller.inner().list_controllers();
     for ctrl_lock in controllers {
         let ctrl = ctrl_lock.read();
         if ctrl.get_player_name() == player_name {
             if let Some(library) = ctrl.get_library() {
-                let categories = library.get_categories();
-                let count = categories.len();
-                return Ok(Json(CategoriesResponse {
-                    player_name: player_name.to_string(),
-                    count,
-                    categories,
-                }));
+                // The version first, as in get_player_albums.
+                let version = with_categories(library.library_version());
+                return lists.answer("categories", &[player_name], version, || {
+                    let categories = library.get_categories().map_err(unreadable)?;
+                    Ok(CategoriesResponse {
+                        player_name: player_name.to_string(),
+                        count: categories.len(),
+                        categories,
+                    })
+                });
             } else {
                 return Err(Custom(
                     Status::NotFound,
@@ -977,23 +939,23 @@ pub fn get_library_categories(
 pub fn get_albums_by_category(
     player_name: &str,
     category: &str,
+    lists: crate::api::listcache::Lists<'_>,
     forwarded_prefix: crate::api::urlprefix::ForwardedPrefix,
     controller: &State<Arc<AudioController>>
-) -> Result<Json<AlbumsDTOResponse>, Custom<String>> {
+) -> Result<crate::api::validated::Validated<AlbumsDTOResponse>, Custom<String>> {
     let controllers = controller.inner().list_controllers();
     for ctrl_lock in controllers {
         let ctrl = ctrl_lock.read();
         if ctrl.get_player_name() == player_name {
             if let Some(library) = ctrl.get_library() {
-                let albums = library.get_albums_by_category(category);
-                let album_dtos: Vec<AlbumDTO> = albums.into_iter()
-                    .map(|album| create_album_dto(album, false, forwarded_prefix.as_deref()))
-                    .collect();
-                return Ok(Json(AlbumsDTOResponse {
-                    player_name: player_name.to_string(),
-                    count: album_dtos.len(),
-                    albums: album_dtos,
-                }));
+                // The version first, as in get_player_albums.
+                let prefix = forwarded_prefix.as_deref();
+                let version = crate::api::urlprefix::prefixed_library_version(library.library_version(), prefix);
+                let key = [player_name, category, prefix.unwrap_or("")];
+                return lists.answer("category", &key, with_categories(version), || {
+                    let albums = library.get_albums_by_category(category).map_err(unreadable)?;
+                    Ok(albums_response(player_name, albums, prefix))
+                });
             } else {
                 return Err(Custom(
                     Status::NotFound,
@@ -2187,11 +2149,49 @@ mod tests {
                     get_library_info,
                     get_player_albums,
                     get_player_artists,
+                    get_library_categories,
+                    get_albums_by_category,
                     get_artist_by_name,
                     get_image,
                 ],
             );
         Client::tracked(rocket).unwrap()
+    }
+
+    /// With the cache, as the daemon has it, every answer is still the one
+    /// without it.
+    #[test]
+    fn a_list_from_the_cache_is_the_one_for_this_client() {
+        let mut controller = AudioController::new();
+        controller.add_controller(Box::new(StubPlayer));
+        let rocket = rocket::build()
+            .manage(Arc::new(controller))
+            .manage(crate::api::listcache::ListCache::default())
+            .mount("/api", rocket::routes![get_player_albums, get_player_artists, get_library_categories, get_albums_by_category]);
+        let client = Client::tracked(rocket).unwrap();
+        let get = |path: &str, prefix: Option<&'static str>, coding: &'static str| {
+            let mut request = client.get(path.to_string()).header(Header::new("Accept-Encoding", coding));
+            if let Some(prefix) = prefix {
+                request = request.header(Header::new("X-Forwarded-Prefix", prefix));
+            }
+            let answer = request.dispatch();
+            assert_eq!(answer.status(), Status::Ok, "{path}");
+            assert_eq!(answer.headers().get_one("Content-Encoding").is_some(), coding == "gzip", "{path}");
+            let data = answer.into_bytes().unwrap();
+            if coding != "gzip" {
+                return serde_json::from_slice::<serde_json::Value>(&data).unwrap();
+            }
+            serde_json::from_reader(flate2::read::GzDecoder::new(&data[..])).unwrap()
+        };
+        for path in ["albums", "artists", "categories", "albums/by-category/Rock", "albums/by-category/Jazz"] {
+            let path = format!("/api/library/stub/{path}");
+            for prefix in [None, Some("/api/audiocontrol"), None] {
+                let plain = get_json(&path, prefix);
+                assert_eq!(get(&path, prefix, "gzip"), plain, "{path} {prefix:?}");
+                assert_eq!(get(&path, prefix, "gzip"), plain, "{path} {prefix:?}, again");
+                assert_eq!(get(&path, prefix, "identity"), plain, "{path} {prefix:?}, unpacked");
+            }
+        }
     }
 
     /// GET `path`, optionally announcing a forwarded prefix, and parse the

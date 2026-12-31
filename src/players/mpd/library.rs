@@ -985,6 +985,12 @@ impl MPDLibrary {
     /// 
     /// Returns a tuple of (binary data, mime-type) of the cover art if found, None otherwise
     pub fn get_album_cover(&self, id: &crate::data::Identifier) -> Option<(Vec<u8>, String)> {
+        self.look_for_album_cover(id, &mut false)
+    }
+
+    /// Sets `certain` if nothing is found because the album has no cover, and
+    /// not because the album is unknown or a server is away. Only ampd tells.
+    fn look_for_album_cover(&self, id: &crate::data::Identifier, certain: &mut bool) -> Option<(Vec<u8>, String)> {
         // First, look up the album by its ID
         let album = self.get_album_by_id(id)?;
         debug!("Found album with ID {}: {}", id, album.name);
@@ -1024,7 +1030,16 @@ impl MPDLibrary {
 
         // ampd looks in the folder and inside the files itself.
         if let Some(ampd) = self.ampd() {
-            let (data, mime_type) = ampd.cover(id)?;
+            let (data, mime_type) = match ampd.cover(id) {
+                Ok(found) => {
+                    *certain = found.is_none();
+                    found?
+                }
+                Err(e) => {
+                    warn!("ampd: cannot read a cover: {}", e);
+                    return None;
+                }
+            };
             let _ = crate::helpers::imagecache::store_album_cover(&artist_name, &album.name, year, data.clone(), mime_type.clone());
             return Some((data, mime_type));
         }
@@ -1577,6 +1592,18 @@ impl LibraryInterface for MPDLibrary {
         self.get_albums_by_artist_id(artist_id)
     }
     
+    fn find_image(&self, identifier: String) -> Result<Option<(Vec<u8>, String)>, LibraryError> {
+        let mut certain = false;
+        let found = match identifier.strip_prefix("album:").and_then(|id| id.parse().ok()) {
+            Some(id) => self.look_for_album_cover(&crate::data::Identifier::Numeric(id), &mut certain),
+            None => self.get_image(identifier),
+        };
+        match found {
+            None if !certain => Err(LibraryError::QueryError("no image found".to_string())),
+            found => Ok(found),
+        }
+    }
+
     fn get_image(&self, identifier: String) -> Option<(Vec<u8>, String)> {
         debug!("Retrieving image for identifier: {}", identifier);
         
@@ -2872,6 +2899,22 @@ mod tests {
         assert!(job.finished && job.progress.unwrap().contains("ABBA - Gold - SOS"));
         assert_eq!((job.completed_items, job.total_items), (Some(25), Some(100)));
         assert_eq!(asked.lock().iter().filter(|t| *t == "/library/scan").count(), 3);
+    }
+
+    /// Only then may browsers remember it.
+    #[test]
+    #[serial_test::serial(ampd_scan)]
+    fn an_album_certainly_has_no_cover_only_if_ampd_says_so() {
+        let (ampd, status, _) = crate::players::mpd::ampd::tests::library();
+        let library = library_at("");
+        let find = |id: &str| LibraryInterface::find_image(&library, format!("album:{id}"));
+        library.albums.write().insert("1".into(), bare_album("From MPD", 1));
+        assert!(find("1").is_err(), "MPD is away");
+        library.use_ampd(ampd, status);
+        assert!(matches!(find("20"), Ok(None)), "it has none");
+        assert!(find("21").is_err(), "ampd failed");
+        assert!(find("99").is_err(), "no such album");
+        assert!(find("x").is_err(), "no such identifier");
     }
 
     /// With ampd nothing is loaded, and everything still has an answer.

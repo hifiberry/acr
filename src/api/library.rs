@@ -1412,7 +1412,8 @@ pub enum ImageOrRedirect {
 ///
 /// Finding out that an album has no cover takes a look into its folder and its
 /// files, on a disk that may be slow, and a grid asks for all of its albums on
-/// every visit. Not for long, because a cover may be added.
+/// every visit. Not for long, because a cover may be added, and never when the
+/// library could not find out: that may work again a moment later.
 #[derive(rocket::response::Responder)]
 #[response(status = 404)]
 pub struct MissingCover {
@@ -1587,17 +1588,22 @@ pub fn get_image(
                 let resized = target
                     .and_then(|rung| resize_via_cache(library.as_ref(), identifier, rung));
 
+                let mut none_for_sure = false;
                 let image = match resized {
                     Some(variant) => Some(variant),
                     // The library keeps what it finds in the image cache, so
                     // there may be a variant now. Browsers keep an album cover
                     // for a year: were the original sent this first time, every
                     // browser would keep the original of each album.
-                    None => library.get_image(identifier.to_string()).map(|original| {
-                        target
-                            .and_then(|rung| resize_via_cache(library.as_ref(), identifier, rung))
-                            .unwrap_or(original)
-                    }),
+                    None => {
+                        let found = library.find_image(identifier.to_string());
+                        none_for_sure = matches!(found, Ok(None));
+                        found.ok().flatten().map(|original| {
+                            target
+                                .and_then(|rung| resize_via_cache(library.as_ref(), identifier, rung))
+                                .unwrap_or(original)
+                        })
+                    }
                 };
 
                 if let Some((data, mime_type)) = image {
@@ -1607,7 +1613,7 @@ pub fn get_image(
                         cache_control,
                         if_none_match.0,
                     )));
-                } else if identifier.starts_with("album:") {
+                } else if none_for_sure {
                     return Ok(ImageOrRedirect::Missing(MissingCover::of(identifier)));
                 } else {
                     // Image not found
@@ -2116,6 +2122,13 @@ mod tests {
             let _ = crate::helpers::imagecache::store_album_cover("Stub Artist", "Stub Album", None, found.0.clone(), found.1.clone());
             Some(found)
         }
+        /// Album 8 has no cover. Of any other nothing is known.
+        fn find_image(&self, identifier: String) -> Result<Option<(Vec<u8>, String)>, LibraryError> {
+            match self.get_image(identifier.clone()) {
+                None if identifier != "album:8" => Err(LibraryError::ConnectionError("away".into())),
+                found => Ok(found),
+            }
+        }
         fn library_version(&self) -> Option<String> {
             Some("42".to_string())
         }
@@ -2305,6 +2318,8 @@ mod tests {
             answer.headers().get_one("Cache-Control").map(str::to_string)
         };
         assert_eq!(missing("/api/library/stub/image/album:8?size=280").as_deref(), Some("public, max-age=300"));
+        // Not when the server is away: it may be back a moment later.
+        assert_eq!(missing("/api/library/stub/image/album:9?size=280"), None);
         assert_eq!(missing("/api/library/stub/image/b.flac"), None);
         assert_eq!(missing("/api/library/nobody/image/album:8"), None);
     }

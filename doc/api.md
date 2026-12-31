@@ -2256,7 +2256,9 @@ original: acr never upscales. A size that is not a positive integer is a
 `400`, not a silent fallback.
 
 An album without a cover is a `404` with `Cache-Control: public, max-age=300`:
-looking for one is slow, and a client need not ask again on every visit.
+looking for one is slow, and a client need not ask again on every visit. The
+header is only sent when the library is sure, which so far only ampd tells. If
+the server is away or the album is unknown, the `404` comes without it.
 
 Responses carry an `ETag` and honour `If-None-Match` with a `304`. The
 `Cache-Control` header depends on the identifier: `album:` art does not

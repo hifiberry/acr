@@ -411,21 +411,21 @@ impl AmpdLibrary {
             .collect()
     }
 
-    /// From the album's folder, or else from inside its files.
-    pub fn cover(&self, album: &Identifier) -> Option<(Vec<u8>, String)> {
+    /// From the album's folder, or else from inside its files. None if ampd
+    /// says that there is none.
+    pub fn cover(&self, album: &Identifier) -> Result<Option<(Vec<u8>, String)>, LibraryError> {
         use std::io::Read;
-        let answer = match self.call(&format!("/albums/{}/cover", album.numeric()?), &[]) {
+        let Some(id) = album.numeric() else { return Ok(None) };
+        let answer = match self.call(&format!("/albums/{id}/cover"), &[]) {
             Ok(answer) => answer,
-            Err(Failure::NotFound) => return None,
-            Err(e) => {
-                warn!("ampd: cannot read a cover: {}", LibraryError::from(e));
-                return None;
-            }
+            Err(Failure::NotFound) => return Ok(None),
+            Err(e) => return Err(e.into()),
         };
         let kind = answer.content_type().to_string();
         let mut data = Vec::new();
-        answer.into_reader().take(MAX_IMAGE).read_to_end(&mut data).ok()?;
-        Some((data, kind))
+        let read = answer.into_reader().take(MAX_IMAGE).read_to_end(&mut data);
+        read.map_err(|e| LibraryError::ConnectionError(format!("a cover broke off: {e}")))?;
+        Ok(Some((data, kind)))
     }
 
     pub fn apply(&self, batch: &EnrichmentBatch) -> Result<Applied, EnrichmentError> {
@@ -498,6 +498,9 @@ pub(super) mod tests {
                     "/library" => (200, r#"{"albums":11,"artists":22,"tracks":33,"scanning":false,"version":"v5","generation":"g1"}"#.into()),
                     "/albums/12" => (200, format!(r#"{{{ALBUM},"tracks":[{TRACK}]}}"#)),
                     "/albums/12/cover" => (200, "\u{7f}picture".into()),
+                    // One without a cover, one whose cover cannot be read.
+                    "/albums/20" | "/albums/21" => (200, format!(r#"{{{},"tracks":[{TRACK}]}}"#, ALBUM.replace("Abbey Road", "Bare"))),
+                    "/albums/21/cover" => (500, String::new()),
                     "/artists/7" => (200, ARTIST.into()),
                     "/genres" => (200, r#"{"genres":[{"name":"Rock","albums":1},{"name":"Jazz","albums":2}]}"#.into()),
                     "/enrichment" if body.contains("old") => (409, "{}".into()),
@@ -630,8 +633,8 @@ pub(super) mod tests {
     #[test]
     fn covers_come_with_their_kind() {
         let (library, ..) = library();
-        assert_eq!(library.cover(&Identifier::Numeric(12)), Some((b"\x7fpicture".to_vec(), "image/jpeg".into())));
-        assert!(library.cover(&Identifier::Numeric(13)).is_none());
+        assert_eq!(library.cover(&Identifier::Numeric(12)).unwrap(), Some((b"\x7fpicture".to_vec(), "image/jpeg".into())));
+        assert!(library.cover(&Identifier::Numeric(13)).unwrap().is_none());
     }
 
     #[test]

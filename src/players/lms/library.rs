@@ -733,6 +733,7 @@ mod tests {
             artists_flat: None,
             release_date: None,
             tracks: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            tracks_count: None,
             cover_art: None,
             uri: None,
             genres: Vec::new(),

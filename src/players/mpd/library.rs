@@ -5,10 +5,11 @@ use std::time::Instant;
 use log::{debug, info, warn, error};
 use chrono::Datelike;
 use crate::data::{Album, Artist, AlbumArtists, LibraryInterface, LibraryError};
-use crate::data::library::{apply_batch, check_generation, LibraryVersion, NewArtist};
+use crate::data::library::{apply_batch, best_artist_match, check_generation, ArtistMatch, LibraryVersion, NewArtist};
 use acr_types::enrichment::{
     Applied, EnrichmentBatch, EnrichmentError, EnrichmentSink,
 };
+use crate::players::mpd::ampd::{self, AmpdLibrary};
 use crate::players::mpd::mpd::{MPDPlayerController, mpd_image_url};
 use crate::helpers::url_encoding;
 use crate::helpers::lyrics::LyricsProvider;
@@ -46,6 +47,15 @@ pub struct MPDLibrary {
     /// Flag to control metadata enhancement
     enhance_metadata: bool,
     
+    /// Set when the server is ampd, which is then asked instead of the maps
+    /// above; they stay empty.
+    ampd: Arc<RwLock<Option<AmpdLibrary>>>,
+
+    ampd_address: String,
+
+    /// Held while the library is read again: two loads at once would mix.
+    refreshing: Arc<Mutex<()>>,
+
     /// Reference to the MPDPlayerController that owns this library
     controller: Arc<MPDPlayerController>,
 }
@@ -69,8 +79,54 @@ impl MPDLibrary {
             loading_progress: Arc::new(Mutex::new(0.0)),
             artist_separators: Arc::new(Mutex::new(None)),
             enhance_metadata,
+            ampd: Arc::new(RwLock::new(None)),
+            ampd_address: ampd::ADDRESS.to_string(),
+            refreshing: Arc::new(Mutex::new(())),
             controller,
         }
+    }
+
+    fn ampd(&self) -> Option<AmpdLibrary> {
+        self.ampd.read().clone()
+    }
+
+    /// Ask ampd from now on, and drop what was loaded.
+    fn use_ampd(&self, ampd: AmpdLibrary, status: ampd::Status) {
+        info!("The library is read from ampd as needed: {} albums, {} tracks", status.albums, status.tracks);
+        *self.ampd.write() = Some(ampd.clone());
+        *self.albums.write() = HashMap::new();
+        *self.artists.write() = HashMap::new();
+        *self.album_artists.write() = AlbumArtists::new();
+        *self.loading_progress.lock() = 1.0;
+        *self.library_loaded.lock() = true;
+        self.controller.notify_library_changed(Some(status.version), Some(status.generation));
+        if self.enhance_metadata {
+            crate::helpers::imageprewarm::prewarm_album_variants_in_background(move || ampd.albums().unwrap_or_default());
+        }
+    }
+
+    /// The connection to the server is a new one, and so may be the server: ask
+    /// again where the library is. With MPD before and after, nothing is done.
+    pub fn server_is_back(&self) {
+        if !self.is_loaded() {
+            return;
+        }
+        let is_ampd = matches!(AmpdLibrary::find(&self.hostname, &self.ampd_address), Ok(Some(_)));
+        if is_ampd || self.ampd().is_some() {
+            if let Err(e) = self.refresh_library() {
+                warn!("Cannot read the library after a reconnect: {}", e);
+            }
+        }
+    }
+
+    fn with_album_fields(&self, mut albums: Vec<Album>) -> Vec<Album> {
+        albums.iter_mut().for_each(|album| self.populate_calculated_album_fields(album));
+        albums
+    }
+
+    fn with_artist_fields(&self, mut artist: Artist) -> Artist {
+        self.populate_calculated_artist_fields(&mut artist);
+        artist
     }
     
     /// Populate calculated fields in album objects
@@ -701,6 +757,9 @@ impl MPDLibrary {
 
     /// Get album by ID
     pub fn get_album_by_id(&self, id: &crate::data::Identifier) -> Option<Album> {
+        if let Some(ampd) = self.ampd() {
+            return self.with_album_fields(ampd.album(id).into_iter().collect()).pop();
+        }
         let albums = self.albums.read();
         // The map is keyed by id, so this is normally one hash lookup. The
         // scan covers a map filled some other way.
@@ -715,6 +774,9 @@ impl MPDLibrary {
 
     /// Get albums by artist ID
     pub fn get_albums_by_artist_id(&self, artist_id: &crate::data::Identifier) -> Vec<Album> {
+        if let Some(ampd) = self.ampd() {
+            return self.with_album_fields(ampd.albums_of(artist_id));
+        }
         let mut result = Vec::new();
         
         // The mapping is taken, copied and *released* before the album map.
@@ -746,11 +808,17 @@ impl MPDLibrary {
     /// list endpoint asks this once per artist, so the difference is the
     /// difference between one map lookup and a pass over the whole library.
     pub fn album_count_for_artist(&self, artist_id: &crate::data::Identifier) -> usize {
+        if let Some(ampd) = self.ampd() {
+            return ampd.artist(artist_id).map_or(0, |(_, count)| count);
+        }
         self.album_artists.read().count_albums_for_artist(artist_id)
     }
 
     /// Get albums by artist name
     pub fn get_albums_by_artist(&self, artist_name: &str) -> Vec<Album> {
+        if self.ampd().is_some() {
+            return self.get_artist_by_name(artist_name).map_or_else(Vec::new, |a| self.get_albums_by_artist_id(&a.id));
+        }
         let mut result = Vec::new();
         
         // First get the artist by name to get the artist ID
@@ -778,6 +846,9 @@ impl MPDLibrary {
 
     /// Get album by artist and album name
     pub fn get_album_by_artist_and_name(&self, artist: &str, album: &str) -> Option<Album> {
+        if let Some(ampd) = self.ampd() {
+            return self.with_album_fields(ampd.album_named(artist, album).into_iter().collect()).pop();
+        }
         // Implementation to find album by both artist and album name
         let albums = self.albums.read();
         let artist_lower = artist.to_lowercase();
@@ -798,6 +869,9 @@ impl MPDLibrary {
 
     /// Get artist by name
     pub fn get_artist_by_name(&self, name: &str) -> Option<Artist> {
+        if let Some(ampd) = self.ampd() {
+            return ampd.artist_named(name).map(|artist| self.with_artist_fields(artist));
+        }
         let artists = self.artists.read();
         let name_lower = name.to_lowercase();
         let found = artists.get(name)
@@ -861,6 +935,13 @@ impl MPDLibrary {
 
         let uri = uri.as_deref().unwrap();
         debug!("Attempting to retrieve cover art for album {} using URI: {}", album.name, uri);
+
+        // ampd looks in the folder and inside the files itself.
+        if let Some(ampd) = self.ampd() {
+            let (data, mime_type) = ampd.cover(id)?;
+            let _ = crate::helpers::imagecache::store_album_cover(&artist_name, &album.name, year, data.clone(), mime_type.clone());
+            return Some((data, mime_type));
+        }
         
         // Step 2: Try MPD's albumart command
         if let Some((data, mime_type)) = self.cover_art(uri) {
@@ -980,6 +1061,9 @@ impl MPDLibrary {
     /// album. Multi-disc albums keep their tracks in per-disc subdirectories, so
     /// a full scan of the track lists is used as a fallback.
     fn get_album_by_track_uri(&self, track_uri: &str) -> Option<Album> {
+        if let Some(ampd) = self.ampd() {
+            return ampd.album_of_track(track_uri);
+        }
         let track_dir = self.get_album_directory(track_uri);
 
         let albums = self.albums.read();
@@ -1121,10 +1205,16 @@ impl LibraryInterface for MPDLibrary {
     }
 
     fn library_version(&self) -> Option<String> {
+        if let Some(ampd) = self.ampd() {
+            return ampd.status().map(|s| s.version);
+        }
         Some(self.library_version.token())
     }
 
     fn library_generation(&self) -> Option<String> {
+        if let Some(ampd) = self.ampd() {
+            return ampd.status().map(|s| s.generation);
+        }
         Some(self.library_version.generation_token())
     }
 
@@ -1133,6 +1223,24 @@ impl LibraryInterface for MPDLibrary {
     }
 
     fn refresh_library(&self) -> Result<(), LibraryError> {
+        let _one_at_a_time = self.refreshing.lock();
+        match AmpdLibrary::find(&self.hostname, &self.ampd_address) {
+            Ok(Some((ampd, status))) => {
+                self.use_ampd(ampd, status);
+                self.controller.notify_database_update(None, None, None, Some(100.0));
+                return Ok(());
+            }
+            // ampd stays in use until something else has a library.
+            Ok(None) => {}
+            Err(e) if self.ampd().is_none() => {
+                warn!("Not known whether this is ampd ({}); loading over the MPD protocol", e);
+            }
+            Err(e) => {
+                self.controller.notify_database_update(None, None, None, Some(100.0));
+                return Err(e);
+            }
+        }
+
         debug!("Refreshing MPD library data using MPDLibraryLoader");
         let start_time = Instant::now();
         
@@ -1146,6 +1254,7 @@ impl LibraryInterface for MPDLibrary {
             Ok(albums) => {
                 // Mark as not loaded during update
                 *self.library_loaded.lock() = false;
+                *self.ampd.write() = None;
 
                 // Bump here too, not just at the end of this function. The
                 // mutation actually starts now - reset_albums_for_reload() below,
@@ -1217,9 +1326,10 @@ impl LibraryInterface for MPDLibrary {
                 info!("Library load complete in {:.2?}", total_time);
                 
                 if self.enhance_metadata {
-                    crate::helpers::imageprewarm::prewarm_album_variants_in_background(
-                        self.albums.clone(),
-                    );
+                    let albums = self.albums.clone();
+                    crate::helpers::imageprewarm::prewarm_album_variants_in_background(move || {
+                        albums.read().values().cloned().collect()
+                    });
                 }
                 
                 Ok(())
@@ -1237,6 +1347,13 @@ impl LibraryInterface for MPDLibrary {
     }
     
     fn counts(&self) -> crate::data::library::LibraryCounts {
+        if let Some(ampd) = self.ampd() {
+            return ampd.status().map_or_else(Default::default, |s| crate::data::library::LibraryCounts {
+                albums: s.albums,
+                artists: s.artists,
+                tracks: s.tracks,
+            });
+        }
         // Counted under the read locks, without copying a single album.
         let albums = self.albums.read();
         crate::data::library::LibraryCounts {
@@ -1247,6 +1364,12 @@ impl LibraryInterface for MPDLibrary {
     }
 
     fn get_albums(&self) -> Vec<Album> {
+        if let Some(ampd) = self.ampd() {
+            return self.with_album_fields(ampd.albums().unwrap_or_else(|e| {
+                warn!("{}", e);
+                Vec::new()
+            }));
+        }
         let albums = self.albums.read();
         albums.values().cloned().map(|mut album| {
             self.populate_calculated_album_fields(&mut album);
@@ -1254,7 +1377,87 @@ impl LibraryInterface for MPDLibrary {
         }).collect()
     }
     
+    fn list_artists(&self) -> Result<Vec<(Artist, usize)>, LibraryError> {
+        if let Some(ampd) = self.ampd() {
+            return Ok(ampd.artists()?.into_iter().map(|(a, count)| (self.with_artist_fields(a), count)).collect());
+        }
+        Ok(self
+            .get_artists()
+            .into_iter()
+            .map(|artist| {
+                let count = self.album_count_for_artist(&artist.id);
+                (artist, count)
+            })
+            .collect())
+    }
+
+    fn list_albums(&self) -> Result<Vec<Album>, LibraryError> {
+        match self.ampd() {
+            Some(ampd) => Ok(self.with_album_fields(ampd.albums()?)),
+            None => Ok(self.get_albums()),
+        }
+    }
+
+    fn find_artist_fuzzy(&self, name: &str) -> Option<ArtistMatch> {
+        let Some(ampd) = self.ampd() else {
+            return best_artist_match(&self.get_artists(), name);
+        };
+        // Only a name that is not there needs the whole list.
+        if let Some(artist) = self.get_artist_by_name(name) {
+            return best_artist_match(&[artist], name);
+        }
+        let mut found = best_artist_match(&self.get_artists(), name)?;
+        found.artist = self.with_artist_fields(ampd.artist(&found.artist.id)?.0);
+        Some(found)
+    }
+
+    fn get_artist_by_mbid(&self, mbid: &str) -> Option<Artist> {
+        if let Some(ampd) = self.ampd() {
+            return ampd.artist_with_mbid(mbid).map(|artist| self.with_artist_fields(artist));
+        }
+        self.get_artists()
+            .into_iter()
+            .find(|artist| artist.metadata.as_ref().is_some_and(|meta| meta.mbid.iter().any(|id| id == mbid)))
+    }
+
+    fn get_artist_by_id(&self, id: &crate::data::Identifier) -> Option<Artist> {
+        if let Some(ampd) = self.ampd() {
+            return ampd.artist(id).map(|(artist, _)| self.with_artist_fields(artist));
+        }
+        self.get_artists().into_iter().find(|artist| &artist.id == id)
+    }
+
+    fn get_raw_album_genres(&self) -> Vec<String> {
+        if let Some(ampd) = self.ampd() {
+            return ampd.genres();
+        }
+        let genres: std::collections::BTreeSet<String> =
+            self.albums.read().values().flat_map(|a| a.genres.iter().cloned()).collect();
+        genres.into_iter().collect()
+    }
+
+    fn get_albums_by_genre(&self, genre: &str) -> Vec<Album> {
+        if let Some(ampd) = self.ampd() {
+            return self.with_album_fields(ampd.albums_of_genre(genre));
+        }
+        let wanted = genre.to_lowercase();
+        self.get_albums()
+            .into_iter()
+            .filter(|a| {
+                let cleaned = crate::helpers::genre_cleanup::clean_genres_global(a.genres.clone());
+                cleaned.iter().any(|g| g.to_lowercase() == wanted)
+            })
+            .collect()
+    }
+
     fn get_artists(&self) -> Vec<Artist> {
+        if let Some(ampd) = self.ampd() {
+            let artists = ampd.artists().unwrap_or_else(|e| {
+                warn!("{}", e);
+                Vec::new()
+            });
+            return artists.into_iter().map(|(a, _)| self.with_artist_fields(a)).collect();
+        }
         let artists = self.artists.read();
         artists.values().cloned().map(|mut artist| {
             self.populate_calculated_artist_fields(&mut artist);
@@ -1501,21 +1704,13 @@ impl LibraryInterface for MPDLibrary {
                 })).unwrap_or_else(|_| "{}".to_string()))
             },
             "album_count" => {
-                let albums = self.albums.read();
-                Some(albums.len().to_string())
+                Some(self.counts().albums.to_string())
             },
             "artist_count" => {
-                let artists = self.artists.read();
-                Some(artists.len().to_string())
+                Some(self.counts().artists.to_string())
             },
             "track_count" => {
-                let mut total_tracks = 0;
-                let albums = self.albums.read();
-                for album in albums.values() {
-                    let tracks = album.tracks.lock();
-                    total_tracks += tracks.len();
-                }
-                Some(total_tracks.to_string())
+                Some(self.counts().tracks.to_string())
             },
             "hostname" => Some(self.hostname.clone()),
             "port" => Some(self.port.to_string()),
@@ -1629,6 +1824,11 @@ impl EnrichmentSink for MPDLibrary {
     /// that changed anything, none for a batch that changed nothing, and the
     /// resulting version handed back so the caller can record it as seen.
     fn apply(&self, batch: EnrichmentBatch) -> Result<Applied, EnrichmentError> {
+        // ampd follows the same rules, and keeps the result over a restart.
+        if let Some(ampd) = self.ampd() {
+            return ampd.apply(&batch);
+        }
+
         // A batch that names a generation is claiming to have been computed
         // against that generation of this library; applying it after a reload
         // would write results for albums and artists that are gone. The check
@@ -1756,6 +1956,7 @@ mod tests {
             artists_flat: None,
             release_date: None,
             tracks: Arc::new(Mutex::new(Vec::new())),
+            tracks_count: None,
             cover_art: None,
             uri: None,
             genres: Vec::new(),
@@ -1842,6 +2043,7 @@ mod tests {
             artists_flat: None,
             release_date: None,
             tracks: Arc::new(Mutex::new(tracks)),
+            tracks_count: None,
             cover_art: None,
             uri: None,
             genres: Vec::new(),
@@ -1909,6 +2111,7 @@ mod tests {
             artists_flat: None,
             release_date: None,
             tracks: Arc::new(Mutex::new(Vec::new())),
+            tracks_count: None,
             cover_art: None,
             uri: None,
             genres: Vec::new(),
@@ -2474,5 +2677,93 @@ mod tests {
         for uri in ["/etc/machine-id", "../outside.flac", "a/../../outside.flac", "a/..", "", "a\0b"] {
             assert_eq!(path_inside_music_dir("/music", uri), None, "{uri:?}");
         }
+    }
+
+    /// A port nobody listens on.
+    fn dead_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    fn library_at(ampd_address: &str) -> MPDLibrary {
+        MPDLibrary {
+            enhance_metadata: false,
+            hostname: "127.0.0.1".into(),
+            port: dead_port(),
+            ampd_address: ampd_address.into(),
+            ..MPDLibrary::new()
+        }
+    }
+
+    #[test]
+    fn a_refresh_while_ampd_is_away_does_not_lose_it() {
+        let (address, _) = crate::players::mpd::ampd::tests::stand_in();
+        let mut library = library_at(&address);
+        library.refresh_library().unwrap();
+        assert!(library.ampd().is_some());
+
+        library.ampd_address = format!("http://127.0.0.1:{}", dead_port());
+        assert!(library.refresh_library().is_err());
+        assert!(library.ampd().is_some(), "MPD has no library either");
+    }
+
+    #[test]
+    fn a_change_to_ampd_is_noticed_when_the_connection_is_back() {
+        let (address, _) = crate::players::mpd::ampd::tests::stand_in();
+        let library = library_at(&address);
+        library.albums.write().insert("1".into(), bare_album("From MPD", 1));
+        library.server_is_back();
+        assert!(library.ampd().is_none(), "nothing is loaded yet, and loading is under way");
+        *library.library_loaded.lock() = true;
+        library.server_is_back();
+        assert!(library.ampd().is_some() && library.albums.read().is_empty());
+    }
+
+    #[test]
+    fn a_list_ampd_cannot_give_is_an_error() {
+        let address = crate::players::mpd::ampd::tests::stranger("HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n");
+        let (ampd, status, _) = crate::players::mpd::ampd::tests::library();
+        let library = library_at(&address);
+        library.use_ampd(ampd.at(&address), status);
+        assert!(library.list_albums().is_err() && library.list_artists().is_err());
+    }
+
+    /// With ampd nothing is loaded, and everything still has an answer.
+    #[test]
+    fn with_ampd_the_maps_stay_empty_and_questions_are_passed_on() {
+        let (ampd, status, asked) = crate::players::mpd::ampd::tests::library();
+        let library = MPDLibrary { enhance_metadata: false, ..MPDLibrary::new() };
+        library.albums.write().insert("1".into(), bare_album("Loaded before", 1));
+        library.use_ampd(ampd, status);
+
+        assert!(library.albums.read().is_empty() && library.artists.read().is_empty());
+        assert!(library.is_loaded());
+        assert_eq!(library.counts(), crate::data::library::LibraryCounts { albums: 11, artists: 22, tracks: 33 });
+        assert_eq!(library.library_version().as_deref(), Some("v5"));
+        assert_eq!(library.library_generation().as_deref(), Some("g1"));
+
+        let albums = library.get_albums();
+        assert_eq!((albums.len(), albums[0].tracks_count), (1, Some(2)));
+        assert!(albums[0].cover_art.as_deref().is_some_and(|c| c.ends_with("/album:12")));
+
+        // One question for the list, however many artists there are.
+        let before = asked.lock().len();
+        let artists = library.list_artists().unwrap();
+        assert_eq!((artists.len(), artists[0].1, asked.lock().len() - before), (1, 3, 1));
+
+        let id = crate::data::Identifier::Numeric(7);
+        assert_eq!(library.get_artist_by_id(&id).unwrap().name, "The Beatles");
+        assert_eq!(library.get_albums_by_artist_id(&id).len(), 1);
+        assert_eq!(library.get_albums_by_artist("the beatles").len(), 1);
+        let whole_lists = || asked.lock().iter().filter(|t| *t == "/artists").count();
+        let before = whole_lists();
+        assert!(library.find_artist_fuzzy("The Beatles").is_some());
+        assert_eq!(library.get_artist_by_mbid("m").unwrap().name, "The Beatles");
+        assert_eq!(whole_lists(), before);
+        assert_eq!(LibraryInterface::album_count_for_artist(&library, &id), 3);
+        assert_eq!(library.get_albums_by_genre("Rock").len(), 1);
+        assert_eq!(library.get_raw_album_genres(), ["Jazz", "Rock"]);
+        assert!(library.get_album_by_artist_and_name("The Beatles", "Abbey Road").is_some());
+        assert!(library.get_album_by_track_uri("b/ar/01.flac").is_some());
+        assert_eq!(library.apply(EnrichmentBatch::default()).unwrap().library_version.as_deref(), Some("v6"));
     }
 }

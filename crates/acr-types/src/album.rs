@@ -19,6 +19,9 @@ pub struct Album {
     pub release_date: Option<chrono::NaiveDate>,
     /// List of tracks on this album
     pub tracks: Arc<Mutex<Vec<Track>>>,
+    /// How many tracks there are, where the backend knows without handing
+    /// them out. `None` means: as many as `tracks` holds.
+    pub tracks_count: Option<usize>,
     /// Cover art path (if available)
     pub cover_art: Option<String>,
     /// URI of the first song file in the album (useful for retrieving cover art)
@@ -111,6 +114,7 @@ impl<'de> Deserialize<'de> for Album {
             artists_flat: None, // Initialize artists_flat as None
             release_date: helper.release_date,
             tracks: Arc::new(Mutex::new(helper.tracks)),
+            tracks_count: None,
             cover_art: helper.cover_art,
             uri: helper.uri,
             genres: helper.genres,

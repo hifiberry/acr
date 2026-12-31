@@ -305,7 +305,7 @@ fn create_album_dto(
     // Get the tracks for counting and optional inclusion
     let tracks_lock = album.tracks.lock();
 
-    let tracks_count = tracks_lock.len();
+    let tracks_count = album.tracks_count.unwrap_or(tracks_lock.len());
     let tracks = if include_tracks {
         Some(tracks_lock.clone())
     } else {
@@ -516,7 +516,7 @@ pub fn get_player_albums(
                 }
 
                 // Get all albums
-                let albums = library.get_albums();
+                let albums = library.list_albums().map_err(unreadable)?;
 
                 // Convert albums to DTOs without including tracks
                 let album_dtos = albums.into_iter()
@@ -602,19 +602,15 @@ pub fn get_player_artists(
                 }
 
                 // Get all artists
-                let mut artists = library.get_artists();
+                let mut artists = library.list_artists().map_err(unreadable)?;
 
                 // Sort artists by name
-                artists.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                artists.sort_by_cached_key(|(artist, _)| artist.name.to_lowercase());
 
                 // Create a custom JSON response with only the required fields
                 let mut artists_json = Vec::with_capacity(artists.len());
 
-                for artist in &artists {
-                    // Count from the album-artist mapping. Listing the albums
-                    // here walked the whole library once per artist.
-                    let album_count = library.album_count_for_artist(&artist.id);
-
+                for (artist, album_count) in &artists {
                     // Extract all thumbnail URLs from metadata if available
                     let thumb_urls = artist.metadata.as_ref()
                         .map(|meta| meta.thumb_url.clone())
@@ -625,7 +621,7 @@ pub fn get_player_artists(
                         artist.name.clone(),
                         artist.id.to_string(),
                         artist.is_multi,
-                        album_count,
+                        *album_count,
                         thumb_urls,
                         forwarded_prefix.as_deref(),
                     );
@@ -829,8 +825,7 @@ pub fn get_albums_by_artist_id(
                     .collect::<Vec<AlbumDTO>>();
 
                 // Try to find the artist name for better response
-                let artist_name = library.get_artists().into_iter()
-                    .find(|artist| artist.id == crate::data::Identifier::Numeric(artist_id_parsed))
+                let artist_name = library.get_artist_by_id(&artist_id_identifier)
                     .map_or_else(
                         || format!("Artist ID: {}", artist_id),
                         |artist| artist.name
@@ -1010,6 +1005,23 @@ pub fn get_albums_by_category(
     Err(Custom(Status::NotFound, format!("Player '{}' not found", player_name)))
 }
 
+/// The library exists but cannot be read now.
+fn unreadable(e: crate::data::library::LibraryError) -> Custom<String> {
+    Custom(Status::ServiceUnavailable, format!("The library cannot be read: {}", e))
+}
+
+/// How many of the albums each artist takes part in.
+fn album_counts(albums: &[Album]) -> std::collections::HashMap<String, usize> {
+    let mut counts = std::collections::HashMap::new();
+    for album in albums {
+        let names: std::collections::HashSet<String> = album.artists.lock().iter().cloned().collect();
+        for name in names {
+            *counts.entry(name).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
 /// Get all artists filtered by category via artist metadata (case-insensitive, cleanup applied)
 #[get("/library/<player_name>/artists/by-category/<category>")]
 pub fn get_artists_by_category(
@@ -1023,11 +1035,9 @@ pub fn get_artists_by_category(
         if ctrl.get_player_name() == player_name {
             if let Some(library) = ctrl.get_library() {
                 let artists = library.get_artists_by_category(category);
-                let all_albums = library.get_albums();
+                let album_counts = album_counts(&library.get_albums());
                 let enhanced: Vec<serde_json::Value> = artists.iter().map(|artist| {
-                    let albums_count = all_albums.iter().filter(|album| {
-                        album.artists.lock().iter().any(|a| a == &artist.name)
-                    }).count();
+                    let albums_count = album_counts.get(&artist.name).copied().unwrap_or(0);
                     serde_json::json!({
                         "id": artist.id.to_string(),
                         "name": artist.name,
@@ -1065,11 +1075,9 @@ pub fn get_artists_by_genre(
         if ctrl.get_player_name() == player_name {
             if let Some(library) = ctrl.get_library() {
                 let artists = library.get_artists_by_genre(genre);
-                let all_albums = library.get_albums();
+                let album_counts = album_counts(&library.get_albums());
                 let enhanced: Vec<serde_json::Value> = artists.iter().map(|artist| {
-                    let albums_count = all_albums.iter().filter(|album| {
-                        album.artists.lock().iter().any(|a| a == &artist.name)
-                    }).count();
+                    let albums_count = album_counts.get(&artist.name).copied().unwrap_or(0);
                     serde_json::json!({
                         "id": artist.id.to_string(),
                         "name": artist.name,
@@ -1319,8 +1327,7 @@ fn get_artist_internal(
                         match identifier.parse::<u64>() {
                             Ok(id) => {
                                 // Find artist with matching ID
-                                let all_artists = library.get_artists();
-                                all_artists.into_iter().find(|a| a.id == crate::data::Identifier::Numeric(id))
+                                library.get_artist_by_id(&crate::data::Identifier::Numeric(id))
                             },
                             Err(_) => {
                                 return Err(Custom(
@@ -1331,15 +1338,7 @@ fn get_artist_internal(
                         }
                     },
                     ArtistLookupType::ByMbid => {
-                        // Find artist with matching MBID
-                        let all_artists = library.get_artists();
-                        all_artists.into_iter().find(|a| {
-                            if let Some(meta) = &a.metadata {
-                                meta.mbid.iter().any(|id| id == identifier)
-                            } else {
-                                false
-                            }
-                        })
+                        library.get_artist_by_mbid(identifier)
                     }
                 };
                 
@@ -1929,6 +1928,7 @@ mod tests {
             artists_flat: None,
             release_date: None,
             tracks: Arc::new(Mutex::new(Vec::new())),
+            tracks_count: None,
             cover_art: cover_art.map(ToOwned::to_owned),
             uri: None,
             genres: Vec::new(),
@@ -2059,6 +2059,7 @@ mod tests {
                 artists_flat: None,
                 release_date: None,
                 tracks: Arc::new(Mutex::new(Vec::new())),
+                tracks_count: None,
                 cover_art: Some("/api/library/stub/image/album:7".to_string()),
                 uri: None,
                 genres: Vec::new(),

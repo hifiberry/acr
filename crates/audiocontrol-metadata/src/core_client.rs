@@ -131,6 +131,10 @@ impl std::fmt::Display for EnrichmentPostError {
 pub struct CoreClient {
     base: String,
     timeout_secs: u64,
+    /// For whole lists and for storing a batch: a library that is not in the
+    /// player daemon's memory is read from a database, on a small device and
+    /// possibly while it is scanning.
+    list_timeout_secs: u64,
     /// The last Spotify access token read from the player daemon, and when.
     spotify_token: Mutex<Option<(Option<String>, Instant)>>,
 }
@@ -140,6 +144,7 @@ impl CoreClient {
         Self {
             base: base_url.trim_end_matches('/').to_string(),
             timeout_secs: 5,
+            list_timeout_secs: 60,
             spotify_token: Mutex::new(None),
         }
     }
@@ -314,8 +319,11 @@ impl CoreClient {
     }
 
     fn get(&self, path: &str) -> Result<serde_json::Value, String> {
-        let client = http_client::new_http_client(self.timeout_secs);
-        client
+        self.get_within(self.timeout_secs, path)
+    }
+
+    fn get_within(&self, seconds: u64, path: &str) -> Result<serde_json::Value, String> {
+        http_client::new_http_client(seconds)
             .get_json_with_headers(&format!("{}{}", self.base, path), &[])
             .map_err(|e| e.to_string())
     }
@@ -350,7 +358,7 @@ impl CoreClient {
     /// either. A stored ETag would be state that can only be stale, and the
     /// 304 branch it justified could not be reached.
     pub fn artists(&self, player: &str) -> Result<Vec<ArtistRef>, String> {
-        let v = self.get(&format!("/library/{}/artists", urlencoding::encode(player)))?;
+        let v = self.get_within(self.list_timeout_secs, &format!("/library/{}/artists", urlencoding::encode(player)))?;
         let Some(artists) = v.get("artists").and_then(|a| a.as_array()) else {
             // The route omits the key when the library holds no artists.
             return Ok(Vec::new());
@@ -369,7 +377,7 @@ impl CoreClient {
     /// The library's albums with the genres each already carries.
     /// `GET /library/<p>/albums`. See [`Self::artists`] for why no ETag is sent.
     pub fn albums(&self, player: &str) -> Result<Vec<LibraryAlbum>, String> {
-        let v = self.get(&format!("/library/{}/albums", urlencoding::encode(player)))?;
+        let v = self.get_within(self.list_timeout_secs, &format!("/library/{}/albums", urlencoding::encode(player)))?;
         let Some(albums) = v.get("albums").and_then(|a| a.as_array()) else {
             return Ok(Vec::new());
         };
@@ -440,7 +448,7 @@ impl CoreClient {
         );
         let payload =
             serde_json::to_value(batch).map_err(|e| EnrichmentPostError::Failed(e.to_string()))?;
-        let client = http_client::new_http_client(self.timeout_secs);
+        let client = http_client::new_http_client(self.list_timeout_secs);
         // `post_json_status`, not `post_json_value`: the latter turns a 409
         // into an error string with the body discarded, and the body is where
         // the generation is.

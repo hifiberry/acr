@@ -1,11 +1,8 @@
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Datelike;
 use log::{debug, info, warn};
-use parking_lot::RwLock;
 
 use crate::data::Album;
 use crate::helpers::imageresize::prewarm_sizes;
@@ -69,7 +66,7 @@ impl Drop for RunningGuard {
 /// second library refresh from starting a second, concurrently-writing copy
 /// of this walk.
 pub fn prewarm_album_variants_in_background(
-    albums_collection: Arc<RwLock<HashMap<String, Album>>>,
+    list: impl FnOnce() -> Vec<Album> + Send + 'static,
 ) {
     std::thread::spawn(move || {
         if PREWARM_RUNNING
@@ -97,18 +94,16 @@ pub fn prewarm_album_variants_in_background(
         }
 
         // Snapshot what we need so the library lock is not held while decoding.
-        let albums: Vec<(String, String, Option<i32>)> = {
-            let map = albums_collection.read();
-            map.values()
-                .map(|a| {
-                    let artist = {
-                        let artists = a.artists.lock();
-                        artists.first().cloned().unwrap_or_else(|| "Unknown Artist".to_string())
-                    };
-                    (artist, a.name.clone(), a.release_date.map(|d| d.year()))
-                })
-                .collect()
-        };
+        let albums: Vec<(String, String, Option<i32>)> = list()
+            .into_iter()
+            .map(|a| {
+                let artist = {
+                    let artists = a.artists.lock();
+                    artists.first().cloned().unwrap_or_else(|| "Unknown Artist".to_string())
+                };
+                (artist, a.name, a.release_date.map(|d| d.year()))
+            })
+            .collect();
 
         let total = albums.len();
         info!(

@@ -219,6 +219,7 @@ impl MPDLibraryLoader {
             artists_flat: Some(album_artist),
             release_date,
             tracks,
+            tracks_count: None,
             cover_art: None,
             uri: None,
             genres,
@@ -233,7 +234,7 @@ impl MPDLibraryLoader {
     /// - Year only (YYYY)
     /// 
     /// If only the year is known, it will use January 1st of that year
-    fn parse_release_date(date_str: &str) -> Option<NaiveDate> {
+    pub(super) fn parse_release_date(date_str: &str) -> Option<NaiveDate> {
         // Try full ISO date format (YYYY-MM-DD)
         if let Ok(date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
             return Some(date);

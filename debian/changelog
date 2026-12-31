@@ -12,6 +12,9 @@ hifiberry-audiocontrol (0.27.0) trixie; urgency=medium
     library cannot be read, instead of an empty list.
   * A scan of ampd is a background job with percentage, remaining time and
     the song being read, and sends database_updating events with them.
+  * ampd gets up to a minute and a half to answer, which it can need right
+    after a boot from a slow disk, before the library is loaded over the
+    MPD protocol.
 
  -- HiFiBerry <support@hifiberry.com>  Thu, 31 Dec 2026 05:24:45 +0000
 

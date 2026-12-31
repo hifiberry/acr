@@ -454,6 +454,11 @@ pub(super) mod tests {
 
     /// Answers as ampd does, and remembers what it was asked.
     pub(in crate::players::mpd) fn stand_in() -> (String, Arc<Mutex<Vec<String>>>) {
+        stand_in_after(0)
+    }
+
+    /// The first `sick` answers are errors.
+    pub(in crate::players::mpd) fn stand_in_after(sick: usize) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -481,6 +486,7 @@ pub(super) mod tests {
                 log.lock().push(target.clone());
                 let scans = log.lock().iter().filter(|t| *t == "/library/scan").count();
                 let (status, answer) = match target.as_str() {
+                    _ if log.lock().len() <= sick => (500, String::new()),
                     "/library/scan" if scans > 2 => (200, r#"{"running":false,"files_found":0,"reading":[],"last":{"added":1}}"#.into()),
                     "/library/scan" => (200, r#"{"running":true,"started":1,"files_found":100,"counted":true,"to_read":90,"read":15,"unreadable":0,"percent":25.0,"remaining_s":7300,"folder":null,"reading":["x"],"song":{"path":"p","title":"SOS","artist":"ABBA","album":"Gold"},"last":null}"#.into()),
                     "/library" => (200, r#"{"albums":11,"artists":22,"tracks":33,"scanning":false,"version":"v5","generation":"g1"}"#.into()),

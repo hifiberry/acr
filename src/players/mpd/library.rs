@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::{Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use log::{debug, info, warn, error};
 use chrono::Datelike;
 use crate::data::{Album, Artist, AlbumArtists, LibraryInterface, LibraryError};
@@ -15,6 +15,9 @@ use crate::players::mpd::mpd::{MPDPlayerController, mpd_image_url};
 use crate::helpers::url_encoding;
 use crate::helpers::lyrics::LyricsProvider;
 use crate::helpers::backgroundjobs::BackgroundJobs;
+
+/// How often to ask something that may be ampd what it is.
+const UNSURE_TRIES: u32 = 6;
 
 /// The background job that shows ampd's scan.
 const SCAN_JOB: &str = "ampd_library_scan";
@@ -66,6 +69,9 @@ pub struct MPDLibrary {
     /// Whether a thread reports what ampd's scan does.
     following: Arc<AtomicBool>,
 
+    /// How long to wait before asking again whether the server is ampd.
+    unsure_pause: Duration,
+
     /// Held while the library is read again: two loads at once would mix.
     refreshing: Arc<Mutex<()>>,
 
@@ -95,6 +101,7 @@ impl MPDLibrary {
             ampd: Arc::new(RwLock::new(None)),
             ampd_address: ampd::ADDRESS.to_string(),
             following: Arc::new(AtomicBool::new(false)),
+            unsure_pause: Duration::from_secs(5),
             refreshing: Arc::new(Mutex::new(())),
             controller,
         }
@@ -117,6 +124,24 @@ impl MPDLibrary {
         self.follow_scan();
         if self.enhance_metadata {
             crate::helpers::imageprewarm::prewarm_album_variants_in_background(move || ampd.albums().unwrap_or_default());
+        }
+    }
+
+    /// ampd's library, if the server is ampd. Something that is there but gives
+    /// no answer is asked again for a while: after a boot, ampd waits for a
+    /// busy disk. Loading over the MPD protocol instead would work, but keep a
+    /// copy of the whole library in memory until the next refresh.
+    fn find_ampd(&self) -> Result<Option<(AmpdLibrary, ampd::Status)>, LibraryError> {
+        let mut tries = 1;
+        loop {
+            match AmpdLibrary::find(&self.hostname, &self.ampd_address) {
+                Err(e) if tries < UNSURE_TRIES && self.ampd().is_none() => {
+                    info!("Not known yet whether this is ampd ({}); asking again", e);
+                    tries += 1;
+                    std::thread::sleep(self.unsure_pause);
+                }
+                result => return result,
+            }
         }
     }
 
@@ -1285,7 +1310,7 @@ impl LibraryInterface for MPDLibrary {
 
     fn refresh_library(&self) -> Result<(), LibraryError> {
         let _one_at_a_time = self.refreshing.lock();
-        match AmpdLibrary::find(&self.hostname, &self.ampd_address) {
+        match self.find_ampd() {
             Ok(Some((ampd, status))) => {
                 self.use_ampd(ampd, status);
                 return Ok(());
@@ -2750,6 +2775,7 @@ mod tests {
             hostname: "127.0.0.1".into(),
             port: dead_port(),
             ampd_address: ampd_address.into(),
+            unsure_pause: Duration::ZERO,
             ..MPDLibrary::new()
         }
     }
@@ -2764,6 +2790,21 @@ mod tests {
         library.ampd_address = format!("http://127.0.0.1:{}", dead_port());
         assert!(library.refresh_library().is_err());
         assert!(library.ampd().is_some(), "MPD has no library either");
+    }
+
+    /// Right after a boot, with a slow disk, it can take ampd long to answer.
+    #[test]
+    fn ampd_gets_time_to_answer_before_the_library_is_loaded_over_mpd() {
+        let (address, asked) = crate::players::mpd::ampd::tests::stand_in_after(3);
+        let library = library_at(&address);
+        library.refresh_library().unwrap();
+        assert!(library.ampd().is_some());
+        assert!(asked.lock().len() >= 4);
+
+        // Something that never says what it is must not keep MPD's away.
+        let library = library_at(&crate::players::mpd::ampd::tests::stranger("HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n"));
+        assert!(library.refresh_library().is_err(), "there is no MPD here");
+        assert!(library.ampd().is_none());
     }
 
     #[test]

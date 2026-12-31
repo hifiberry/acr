@@ -38,6 +38,8 @@ pub struct GenreCleanup {
     system_config_path: Option<PathBuf>,
     /// User config path (for read/write)
     pub user_path: PathBuf,
+    /// How often it was read again
+    reloads: u32,
 }
 
 // Global instance
@@ -107,6 +109,7 @@ impl GenreCleanup {
             effective_config: effective,
             system_config_path,
             user_path,
+            reloads: 0,
         }
     }
 
@@ -185,16 +188,17 @@ impl GenreCleanup {
         result
     }
 
-    /// Reload from the same paths (re-reads system and user config files)
-    /// The same for the same configuration, also after a restart.
+    /// The same after a restart, but never again once the configuration was
+    /// changed, even if that is taken back.
     fn tag(&self) -> String {
         let mappings: BTreeMap<_, _> = self.mapping_lowercase.iter().collect();
         let ignored: BTreeSet<_> = self.ignore_set.iter().collect();
         let mut hasher = DefaultHasher::new();
         (mappings, ignored).hash(&mut hasher);
-        format!("{:08x}", hasher.finish() as u32)
+        format!("{:08x}.{}", hasher.finish() as u32, self.reloads)
     }
 
+    /// Reload from the same paths (re-reads system and user config files)
     fn reload(&mut self) {
         let system_config = self.system_config_path.as_ref().and_then(|p| {
             if p.exists() {
@@ -219,6 +223,7 @@ impl GenreCleanup {
             .map(|(k, v)| (k.to_lowercase(), v.clone()))
             .collect();
         self.effective_config = effective;
+        self.reloads += 1;
     }
 }
 
@@ -455,6 +460,16 @@ pub fn clean_genre_global(genre: &str) -> Option<String> {
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
+
+    /// A list may be built while the configuration changes, and be kept under
+    /// the tag from before. Taking the change back must not bring it back.
+    #[test]
+    fn a_tag_does_not_come_back() {
+        let mut cleanup = GenreCleanup::from_configs(None, None, None, PathBuf::from("/nonexistent"));
+        let before = cleanup.tag();
+        cleanup.reload();
+        assert_ne!(cleanup.tag(), before);
+    }
 
     #[test]
     fn the_tag_names_the_configuration() {

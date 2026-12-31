@@ -131,6 +131,7 @@ impl<'r, T: Serialize> Responder<'r, 'static> for Validated<T> {
                 .status(Status::NotModified)
                 .header(Header::new("ETag", etag))
                 .header(Header::new("Vary", "X-Forwarded-Prefix"))
+                .header_adjoin(Header::new("Vary", "Accept-Encoding"))
                 .ok(),
         }
     }

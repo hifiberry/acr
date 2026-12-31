@@ -224,6 +224,7 @@ mod tests {
         let c = client();
         let answer = c.get("/list/a").header(Header::new("If-None-Match", "W/\"list-0\"")).dispatch();
         assert_eq!(answer.status(), Status::NotModified);
+        assert_eq!(answer.headers().get("Vary").collect::<Vec<_>>(), ["X-Forwarded-Prefix", "Accept-Encoding"]);
         assert_eq!(built(&c), 0);
     }
 

@@ -754,6 +754,31 @@ pub struct LibraryCounts {
     pub tracks: usize,
 }
 
+/// The artist `name` means, in the order [`LibraryInterface::find_artist_fuzzy`]
+/// describes.
+pub fn best_artist_match(artists: &[Artist], name: &str) -> Option<ArtistMatch> {
+    // Exact match
+    if let Some(artist) = artists.iter().find(|a| a.name == name) {
+        return Some(ArtistMatch { artist: artist.clone(), match_type: ArtistMatchType::Exact, score: 1.0 });
+    }
+    // Case-insensitive match
+    let name_lower = name.to_lowercase();
+    if let Some(artist) = artists.iter().find(|a| a.name.to_lowercase() == name_lower) {
+        return Some(ArtistMatch { artist: artist.clone(), match_type: ArtistMatchType::CaseInsensitive, score: 1.0 });
+    }
+    // Fuzzy match (Jaro-Winkler)
+    const THRESHOLD: f64 = 0.85;
+    artists.iter()
+        .map(|a| (strsim::jaro_winkler(&name_lower, &a.name.to_lowercase()), a))
+        .filter(|(score, _)| *score >= THRESHOLD)
+        .max_by(|(s1, _), (s2, _)| s1.partial_cmp(s2).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(score, artist)| ArtistMatch {
+            artist: artist.clone(),
+            match_type: ArtistMatchType::Fuzzy,
+            score,
+        })
+}
+
 pub trait LibraryInterface {
     /// Create a new library instance with default connection parameters
     fn new() -> Self where Self: Sized;
@@ -770,6 +795,39 @@ pub trait LibraryInterface {
     /// Get all artists
     fn get_artists(&self) -> Vec<Artist>;
     
+    /// All artists, each with the number of its albums.
+    ///
+    /// For a backend that is asked over a line: one question instead of one
+    /// per artist.
+    fn list_artists(&self) -> Result<Vec<(Artist, usize)>, LibraryError> {
+        Ok(self
+            .get_artists()
+            .into_iter()
+            .map(|artist| {
+                let count = self.album_count_for_artist(&artist.id);
+                (artist, count)
+            })
+            .collect())
+    }
+
+    /// All albums, or why they cannot be read. A list that could not be read
+    /// must not be served as an empty library, least of all with a validator.
+    fn list_albums(&self) -> Result<Vec<Album>, LibraryError> {
+        Ok(self.get_albums())
+    }
+
+    /// Get artist by MusicBrainz ID
+    fn get_artist_by_mbid(&self, mbid: &str) -> Option<Artist> {
+        self.get_artists()
+            .into_iter()
+            .find(|artist| artist.metadata.as_ref().is_some_and(|meta| meta.mbid.iter().any(|id| id == mbid)))
+    }
+
+    /// Get artist by ID
+    fn get_artist_by_id(&self, id: &Identifier) -> Option<Artist> {
+        self.get_artists().into_iter().find(|artist| &artist.id == id)
+    }
+
     /// Get album by artist and album name
     fn get_album_by_artist_and_name(&self, artist: &str, album: &str) -> Option<Album>;
     
@@ -788,29 +846,9 @@ pub trait LibraryInterface {
     ///
     /// Default behaviour (no `fuzzy`) is unchanged – call `get_artist_by_name` instead.
     fn find_artist_fuzzy(&self, name: &str) -> Option<ArtistMatch> {
-        let artists = self.get_artists();
-        // Exact match
-        if let Some(artist) = artists.iter().find(|a| a.name == name) {
-            return Some(ArtistMatch { artist: artist.clone(), match_type: ArtistMatchType::Exact, score: 1.0 });
-        }
-        // Case-insensitive match
-        let name_lower = name.to_lowercase();
-        if let Some(artist) = artists.iter().find(|a| a.name.to_lowercase() == name_lower) {
-            return Some(ArtistMatch { artist: artist.clone(), match_type: ArtistMatchType::CaseInsensitive, score: 1.0 });
-        }
-        // Fuzzy match (Jaro-Winkler)
-        const THRESHOLD: f64 = 0.85;
-        artists.iter()
-            .map(|a| (strsim::jaro_winkler(&name_lower, &a.name.to_lowercase()), a))
-            .filter(|(score, _)| *score >= THRESHOLD)
-            .max_by(|(s1, _), (s2, _)| s1.partial_cmp(s2).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(score, artist)| ArtistMatch {
-                artist: artist.clone(),
-                match_type: ArtistMatchType::Fuzzy,
-                score,
-            })
+        best_artist_match(&self.get_artists(), name)
     }
-    
+
     /// Get albums by artist ID
     fn get_albums_by_artist_id(&self, artist_id: &Identifier) -> Vec<Album>;
 
@@ -1124,6 +1162,7 @@ mod tests {
             artists_flat: None,
             release_date: None,
             tracks: Arc::new(Mutex::new(Vec::new())),
+            tracks_count: None,
             cover_art: None,
             uri: None,
             genres: Vec::new(),

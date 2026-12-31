@@ -965,6 +965,7 @@ impl MPDPlayerController {
 
     /// Main event loop for listening to MPD events
     fn run_event_loop(hostname: &str, port: u16, running: Arc<AtomicBool>, player_arc: Arc<Self>) {
+        let mut connected_before = false;
         while running.load(Ordering::SeqCst) {
             // Try to establish a connection for idle mode
             let idle_addr = format!("{}:{}", hostname, port);
@@ -993,6 +994,12 @@ impl MPDPlayerController {
                 }
             };
             
+            if std::mem::replace(&mut connected_before, true) {
+                if let Some(library) = player_arc.get_library() {
+                    thread::spawn(move || library.server_is_back());
+                }
+            }
+
             // Process events until connection fails or shutdown requested
             Self::process_events(idle_client, &running, &player_arc);
             
@@ -1807,6 +1814,11 @@ static PLAYER_STATE: Lazy<Mutex<PlayerStateMap>> = Lazy::new(|| Mutex::new(HashM
 impl MPDPlayerController {
     /// Check MPD database update status and manage background job
     fn check_database_update_status(&self, status: &mpd::Status) {
+        // ampd says what it does in detail; MPD only that it does something.
+        if self.get_library().is_some_and(|library| library.follow_scan()) {
+            return;
+        }
+
         let job_id = "mpd_database_update";
         
         // Check if MPD is currently updating the database

@@ -218,6 +218,7 @@ impl LMSLibraryLoader {
             artists_flat: Some(album_artist.to_string()),
             release_date,
             tracks,
+            tracks_count: None,
             cover_art: None,
             uri: None, // LMS doesn't provide album URIs
             genres,

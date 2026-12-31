@@ -123,7 +123,11 @@ impl MPDLibrary {
         self.controller.notify_library_changed(Some(status.version), Some(status.generation));
         self.follow_scan();
         if self.enhance_metadata {
-            crate::helpers::imageprewarm::prewarm_album_variants_in_background(move || ampd.albums().unwrap_or_default());
+            let covers = ampd.clone();
+            crate::helpers::imageprewarm::prewarm_album_variants_in_background(
+                move || ampd.albums().unwrap_or_default(),
+                Some(Box::new(move |id| covers.cover(id).map_err(|e| e.to_string()))),
+            );
         }
     }
 
@@ -1427,9 +1431,12 @@ impl LibraryInterface for MPDLibrary {
                 
                 if self.enhance_metadata {
                     let albums = self.albums.clone();
-                    crate::helpers::imageprewarm::prewarm_album_variants_in_background(move || {
-                        albums.read().values().cloned().collect()
-                    });
+                    // Nothing is fetched: over the MPD protocol that is slow,
+                    // and it may write covers into the folders of the music.
+                    crate::helpers::imageprewarm::prewarm_album_variants_in_background(
+                        move || albums.read().values().cloned().collect(),
+                        None,
+                    );
                 }
                 
                 Ok(())

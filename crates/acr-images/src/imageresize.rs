@@ -60,26 +60,37 @@ pub enum ResizeError {
 /// serving the original — so an oversized source degrades to a full-size response
 /// rather than taking the daemon down with it.
 pub fn resize(data: &[u8], target_px: u32) -> Result<Resized, ResizeError> {
+    Ok(match resize_all(data, &[target_px])?.pop() {
+        Some((_, scaled, mime)) => Resized::Image(scaled, mime),
+        None => Resized::Original,
+    })
+}
+
+/// [`resize`] to several sizes, decoding the image once. The decode is most of
+/// the work. Sizes the image does not exceed are left out of the answer.
+pub fn resize_all(data: &[u8], targets: &[u32]) -> Result<Vec<(u32, Vec<u8>, String)>, ResizeError> {
     // The header answers "already small enough" without decoding a pixel.
     // Nothing is stored for that answer, so a cover at or below the size asked
     // for used to be decoded in full on every request for it, and once per
     // rung in every pre-warm. A header that cannot be read falls through to
     // the decode, which reports it.
     if let Some((width, height)) = header_dimensions(data) {
-        if width.max(height) <= target_px {
-            debug!("Image longest edge {} <= target {}, serving original", width.max(height), target_px);
-            return Ok(Resized::Original);
+        if targets.iter().all(|target| width.max(height) <= *target) {
+            debug!("Image longest edge {} is within {:?}, serving original", width.max(height), targets);
+            return Ok(Vec::new());
         }
     }
 
     let img = decode_within_limits(data)?;
-
     let longest = img.width().max(img.height());
-    if longest <= target_px {
-        debug!("Image longest edge {} <= target {}, serving original", longest, target_px);
-        return Ok(Resized::Original);
-    }
+    targets
+        .iter()
+        .filter(|target| longest > **target)
+        .map(|target| scale(&img, *target).map(|(data, mime)| (*target, data, mime)))
+        .collect()
+}
 
+fn scale(img: &image::DynamicImage, target_px: u32) -> Result<(Vec<u8>, String), ResizeError> {
     // CatmullRom, not Lanczos3: Lanczos3 is the most expensive filter the crate
     // offers, and this runs on a Raspberry Pi. For a thumbnail drawn in a grid
     // cell at roughly its own size the two are visually indistinguishable, while
@@ -87,21 +98,20 @@ pub fn resize(data: &[u8], target_px: u32) -> Result<Resized, ResizeError> {
     // once per rung per album across a whole library, so the difference is
     // measured in hours.
     let scaled = img.resize(target_px, target_px, FilterType::CatmullRom);
-    let has_alpha = img.color().has_alpha();
     let mut buf = Cursor::new(Vec::new());
 
-    if has_alpha {
+    if img.color().has_alpha() {
         scaled
             .write_to(&mut buf, image::ImageFormat::Png)
             .map_err(|e| ResizeError::Encode(e.to_string()))?;
-        Ok(Resized::Image(buf.into_inner(), "image/png".to_string()))
+        Ok((buf.into_inner(), "image/png".to_string()))
     } else {
         // JpegEncoder cannot take RGBA, and an opaque source loses nothing as RGB.
         let rgb = scaled.to_rgb8();
         JpegEncoder::new_with_quality(&mut buf, JPEG_QUALITY)
             .encode_image(&rgb)
             .map_err(|e| ResizeError::Encode(e.to_string()))?;
-        Ok(Resized::Image(buf.into_inner(), "image/jpeg".to_string()))
+        Ok((buf.into_inner(), "image/jpeg".to_string()))
     }
 }
 
@@ -438,6 +448,19 @@ mod tests {
 
     /// Only the header is read to decide an image is small enough: one cut
     /// short of its pixel data cannot be decoded, and is still answered.
+    #[test]
+    fn several_sizes_are_what_each_would_be_alone() {
+        let data = opaque_png(250, 200);
+        let all = resize_all(&data, &[140, 200, 280]).unwrap();
+        assert_eq!(all.iter().map(|(size, ..)| *size).collect::<Vec<_>>(), [140, 200], "250px is within 280");
+        for (size, scaled, mime) in all {
+            let Resized::Image(alone, kind) = resize(&data, size).unwrap() else { panic!("{size}") };
+            assert_eq!((alone, kind), (scaled, mime));
+        }
+        assert!(resize_all(&data, &[280, 400]).unwrap().is_empty());
+        assert!(resize_all(b"no image", &[140]).is_err());
+    }
+
     #[test]
     fn a_small_enough_image_is_recognised_from_its_header_alone() {
         let png = opaque_png(100, 60);

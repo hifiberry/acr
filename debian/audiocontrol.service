@@ -1,6 +1,8 @@
 [Unit]
 Description=HiFiBerry AudioControl - Audio Player Management Service
-After=network.target sound.target alsa-state.service pulseaudio.service pipewire.service config-server.service
+# Not after the network: whatever needs it retries, and waiting for it delays
+# the volume control and the local players by seconds.
+After=config-boot.service sound.target alsa-state.service pulseaudio.service pipewire.service config-server.service
 After=raat.service shairport-sync.service librespot.service mpd.service
 Wants=sound.target alsa-state.service
 # Ensure we start after audio hardware is detected and configured

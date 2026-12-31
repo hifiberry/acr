@@ -118,6 +118,30 @@ pub fn get_url() -> String {
     }
 }
 
+/// Written by config-boot on installations that set up the sound card before
+/// any service starts. It lives in /run, so it always describes this boot.
+pub const BOOT_SOUNDCARD_FILE: &str = "/run/hifiberry/soundcard.json";
+
+/// Read the sound card that config-boot has set up, in the shape the API
+/// answers with. `None`, meaning "ask the API", unless it names both the card
+/// and its volume control.
+pub fn boot_soundcard(path: &str) -> Option<SystemInfo> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let info: SystemInfo = match serde_json::from_str(&content) {
+        Ok(info) => info,
+        Err(e) => {
+            error!("Ignoring {}: {}", path, e);
+            return None;
+        }
+    };
+    let card = info.soundcard.as_ref()?;
+    if card.hardware_index.is_none() || card.volume_control.is_none() {
+        return None;
+    }
+    info!("Using the sound card from {}", path);
+    Some(info)
+}
+
 /// Get system information from configurator API
 /// 
 /// # Returns
@@ -308,5 +332,31 @@ mod tests {
         let system = system_info.system.unwrap();
         assert_eq!(system.hostname, None);
         assert_eq!(system.pretty_hostname, None);
+    }
+
+    #[test]
+    fn boot_soundcard_is_used_only_if_complete() {
+        let dir = std::env::temp_dir().join(format!("acr-boot-card-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("soundcard.json");
+        let path = file.to_str().unwrap();
+        assert!(boot_soundcard(path).is_none(), "no file");
+
+        for incomplete in [
+            "",
+            "{}",
+            r#"{"soundcard": {"hardware_index": 0}}"#,
+            r#"{"soundcard": {"volume_control": "Digital"}}"#,
+        ] {
+            std::fs::write(&file, incomplete).unwrap();
+            assert!(boot_soundcard(path).is_none(), "{}", incomplete);
+        }
+
+        std::fs::write(&file, r#"{"soundcard": {"name": "DAC+/Amp2", "volume_control": "Digital",
+            "headphone_volume_control": null, "hardware_index": 1, "card_type": ["DAC"]}}"#).unwrap();
+        let card = boot_soundcard(path).unwrap().soundcard.unwrap();
+        assert_eq!(card.hardware_index, Some(1));
+        assert_eq!(card.volume_control.as_deref(), Some("Digital"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

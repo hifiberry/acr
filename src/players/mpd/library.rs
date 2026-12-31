@@ -985,6 +985,12 @@ impl MPDLibrary {
     /// 
     /// Returns a tuple of (binary data, mime-type) of the cover art if found, None otherwise
     pub fn get_album_cover(&self, id: &crate::data::Identifier) -> Option<(Vec<u8>, String)> {
+        self.look_for_album_cover(id, &mut false)
+    }
+
+    /// Sets `certain` if nothing is found because the album has no cover, and
+    /// not because the album is unknown or a server is away. Only ampd tells.
+    fn look_for_album_cover(&self, id: &crate::data::Identifier, certain: &mut bool) -> Option<(Vec<u8>, String)> {
         // First, look up the album by its ID
         let album = self.get_album_by_id(id)?;
         debug!("Found album with ID {}: {}", id, album.name);
@@ -1024,7 +1030,16 @@ impl MPDLibrary {
 
         // ampd looks in the folder and inside the files itself.
         if let Some(ampd) = self.ampd() {
-            let (data, mime_type) = ampd.cover(id)?;
+            let (data, mime_type) = match ampd.cover(id) {
+                Ok(found) => {
+                    *certain = found.is_none();
+                    found?
+                }
+                Err(e) => {
+                    warn!("ampd: cannot read a cover: {}", e);
+                    return None;
+                }
+            };
             let _ = crate::helpers::imagecache::store_album_cover(&artist_name, &album.name, year, data.clone(), mime_type.clone());
             return Some((data, mime_type));
         }
@@ -1577,6 +1592,18 @@ impl LibraryInterface for MPDLibrary {
         self.get_albums_by_artist_id(artist_id)
     }
     
+    fn find_image(&self, identifier: String) -> Result<Option<(Vec<u8>, String)>, LibraryError> {
+        let mut certain = false;
+        let found = match identifier.strip_prefix("album:").and_then(|id| id.parse().ok()) {
+            Some(id) => self.look_for_album_cover(&crate::data::Identifier::Numeric(id), &mut certain),
+            None => self.get_image(identifier),
+        };
+        match found {
+            None if !certain => Err(LibraryError::QueryError("no image found".to_string())),
+            found => Ok(found),
+        }
+    }
+
     fn get_image(&self, identifier: String) -> Option<(Vec<u8>, String)> {
         debug!("Retrieving image for identifier: {}", identifier);
         
@@ -2788,6 +2815,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(ampd_scan)]
     fn a_refresh_while_ampd_is_away_does_not_lose_it() {
         let (address, _) = crate::players::mpd::ampd::tests::stand_in();
         let mut library = library_at(&address);
@@ -2801,6 +2829,7 @@ mod tests {
 
     /// Right after a boot, with a slow disk, it can take ampd long to answer.
     #[test]
+    #[serial_test::serial(ampd_scan)]
     fn ampd_gets_time_to_answer_before_the_library_is_loaded_over_mpd() {
         let (address, asked) = crate::players::mpd::ampd::tests::stand_in_after(3);
         let library = library_at(&address);
@@ -2816,6 +2845,7 @@ mod tests {
 
     /// The web server keeps these answers until the library changes.
     #[test]
+    #[serial_test::serial(ampd_scan)]
     fn genre_lists_that_cannot_be_read_are_errors() {
         let (address, _) = crate::players::mpd::ampd::tests::stand_in();
         let library = library_at(&address);
@@ -2829,6 +2859,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(ampd_scan)]
     fn a_change_to_ampd_is_noticed_when_the_connection_is_back() {
         let (address, _) = crate::players::mpd::ampd::tests::stand_in();
         let library = library_at(&address);
@@ -2841,6 +2872,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(ampd_scan)]
     fn a_list_ampd_cannot_give_is_an_error() {
         let address = crate::players::mpd::ampd::tests::stranger("HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n");
         let (ampd, status, _) = crate::players::mpd::ampd::tests::library();
@@ -2850,7 +2882,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(ampd_scan)]
     fn a_scan_of_ampd_is_a_background_job_until_it_ends() {
+        // Serial with all that find ampd scanning: the list of jobs is global.
         let (ampd, status, asked) = crate::players::mpd::ampd::tests::library();
         let library = library_at("");
         assert!(!library.follow_scan(), "MPD says no more than that it scans");
@@ -2867,8 +2901,25 @@ mod tests {
         assert_eq!(asked.lock().iter().filter(|t| *t == "/library/scan").count(), 3);
     }
 
+    /// Only then may browsers remember it.
+    #[test]
+    #[serial_test::serial(ampd_scan)]
+    fn an_album_certainly_has_no_cover_only_if_ampd_says_so() {
+        let (ampd, status, _) = crate::players::mpd::ampd::tests::library();
+        let library = library_at("");
+        let find = |id: &str| LibraryInterface::find_image(&library, format!("album:{id}"));
+        library.albums.write().insert("1".into(), bare_album("From MPD", 1));
+        assert!(find("1").is_err(), "MPD is away");
+        library.use_ampd(ampd, status);
+        assert!(matches!(find("20"), Ok(None)), "it has none");
+        assert!(find("21").is_err(), "ampd failed");
+        assert!(find("99").is_err(), "no such album");
+        assert!(find("x").is_err(), "no such identifier");
+    }
+
     /// With ampd nothing is loaded, and everything still has an answer.
     #[test]
+    #[serial_test::serial(ampd_scan)]
     fn with_ampd_the_maps_stay_empty_and_questions_are_passed_on() {
         let (ampd, status, asked) = crate::players::mpd::ampd::tests::library();
         let library = MPDLibrary { enhance_metadata: false, ..MPDLibrary::new() };

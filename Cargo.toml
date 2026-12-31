@@ -1,6 +1,6 @@
 [package]
 name = "audiocontrol"
-version = "0.27.1"
+version = "0.27.2"
 authors = ["HiFiBerry <support@hifiberry.com>"]
 edition = "2021"
 # The sources use trait upcasting, stabilised in Rust 1.86. Declaring it makes
@@ -167,6 +167,7 @@ tikv-jemallocator = "0.6"
 serial_test.workspace = true
 tempfile = "3.12"
 tokio-test = "0.4"
+image.workspace = true
 flate2.workspace = true
 
 # Binary targets
@@ -229,12 +230,21 @@ codegen-units = 1        # Use single codegen unit (less parallelism, less space
 panic = "abort"          # Smaller panic handling
 strip = true             # Strip debug symbols
 
+# Scaling a cover takes almost twice as long when built for size. This makes
+# the program 85 KB larger.
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.zune-core]
+opt-level = 3
+
 [workspace]
 members = ["crates/*"]
 resolver = "2"
 
 [workspace.package]
-version = "0.27.1"
+version = "0.27.2"
 edition = "2021"
 rust-version = "1.86"
 license = "MIT"

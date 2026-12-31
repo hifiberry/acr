@@ -1066,6 +1066,17 @@ pub trait LibraryInterface {
     /// depending on the library implementation
     /// returns a tuple of (image data, mime type)
     fn get_image(&self, identifier: String) -> Option<(Vec<u8>, String)>;
+
+    /// Like `get_image`, but `Ok(None)` only if there certainly is no image.
+    ///
+    /// Clients may remember that. A server that is away or slow, or an album
+    /// that is not known (yet), is an error, and so is any doubt.
+    fn find_image(&self, identifier: String) -> Result<Option<(Vec<u8>, String)>, LibraryError> {
+        match self.get_image(identifier) {
+            Some(image) => Ok(Some(image)),
+            None => Err(LibraryError::QueryError("no image found".to_string())),
+        }
+    }
     
     /// An opaque token that changes whenever this library's contents change.
     ///

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::{Mutex, RwLock};
 use std::time::Instant;
 use log::{debug, info, warn, error};
@@ -13,6 +14,15 @@ use crate::players::mpd::ampd::{self, AmpdLibrary};
 use crate::players::mpd::mpd::{MPDPlayerController, mpd_image_url};
 use crate::helpers::url_encoding;
 use crate::helpers::lyrics::LyricsProvider;
+use crate::helpers::backgroundjobs::BackgroundJobs;
+
+/// The background job that shows ampd's scan.
+const SCAN_JOB: &str = "ampd_library_scan";
+/// ampd itself reports as often.
+#[cfg(not(test))]
+const SCAN_PACE: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg(test)]
+const SCAN_PACE: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// MPD library interface that provides access to albums and artists
 #[derive(Clone)]
@@ -53,6 +63,9 @@ pub struct MPDLibrary {
 
     ampd_address: String,
 
+    /// Whether a thread reports what ampd's scan does.
+    following: Arc<AtomicBool>,
+
     /// Held while the library is read again: two loads at once would mix.
     refreshing: Arc<Mutex<()>>,
 
@@ -81,6 +94,7 @@ impl MPDLibrary {
             enhance_metadata,
             ampd: Arc::new(RwLock::new(None)),
             ampd_address: ampd::ADDRESS.to_string(),
+            following: Arc::new(AtomicBool::new(false)),
             refreshing: Arc::new(Mutex::new(())),
             controller,
         }
@@ -100,9 +114,56 @@ impl MPDLibrary {
         *self.loading_progress.lock() = 1.0;
         *self.library_loaded.lock() = true;
         self.controller.notify_library_changed(Some(status.version), Some(status.generation));
+        self.follow_scan();
         if self.enhance_metadata {
             crate::helpers::imageprewarm::prewarm_album_variants_in_background(move || ampd.albums().unwrap_or_default());
         }
+    }
+
+    /// Report what ampd's scan does until it ends, if one is running. False if
+    /// the server is not ampd.
+    pub fn follow_scan(&self) -> bool {
+        let Some(ampd) = self.ampd() else { return false };
+        if self.following.swap(true, Ordering::SeqCst) {
+            return true;
+        }
+        let (following, controller) = (self.following.clone(), self.controller.clone());
+        std::thread::spawn(move || {
+            let jobs = BackgroundJobs::instance();
+            let (mut told, mut failures) = (false, 0);
+            loop {
+                match ampd.scan() {
+                    Ok(scan) if scan.running => {
+                        failures = 0;
+                        if !std::mem::replace(&mut told, true) {
+                            let _ = jobs.register_job(SCAN_JOB.to_string(), "Music library scan".to_string());
+                        }
+                        // Without a total there is no percentage to show.
+                        let (done, total) = match scan.percent {
+                            Some(_) if scan.counted => (Some(scan.done()), Some(scan.files_found)),
+                            _ => (None, None),
+                        };
+                        let _ = jobs.update_job(SCAN_JOB, Some(scan.describe()), done, total);
+                        let song = scan.song.unwrap_or_default();
+                        let title = song.title.or((!song.path.is_empty()).then_some(song.path));
+                        controller.notify_database_update(song.artist, song.album, title, scan.percent);
+                    }
+                    // It may be starting again.
+                    Err(e) if told && failures < 5 => {
+                        debug!("Cannot read the progress of the scan: {}", e);
+                        failures += 1;
+                    }
+                    _ => break,
+                }
+                std::thread::sleep(SCAN_PACE);
+            }
+            if told {
+                let _ = jobs.complete_job(SCAN_JOB);
+                controller.notify_database_update(None, None, None, Some(100.0));
+            }
+            following.store(false, Ordering::SeqCst);
+        });
+        true
     }
 
     /// The connection to the server is a new one, and so may be the server: ask
@@ -1227,7 +1288,6 @@ impl LibraryInterface for MPDLibrary {
         match AmpdLibrary::find(&self.hostname, &self.ampd_address) {
             Ok(Some((ampd, status))) => {
                 self.use_ampd(ampd, status);
-                self.controller.notify_database_update(None, None, None, Some(100.0));
                 return Ok(());
             }
             // ampd stays in use until something else has a library.
@@ -2727,6 +2787,24 @@ mod tests {
         assert!(library.list_albums().is_err() && library.list_artists().is_err());
     }
 
+    #[test]
+    fn a_scan_of_ampd_is_a_background_job_until_it_ends() {
+        let (ampd, status, asked) = crate::players::mpd::ampd::tests::library();
+        let library = library_at("");
+        assert!(!library.follow_scan(), "MPD says no more than that it scans");
+        library.use_ampd(ampd, status);
+        let job = || BackgroundJobs::instance().get_all_jobs().unwrap().into_iter().find(|j| j.id == SCAN_JOB);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while library.following.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let job = job().unwrap();
+        assert!(job.finished && job.progress.unwrap().contains("ABBA - Gold - SOS"));
+        assert_eq!((job.completed_items, job.total_items), (Some(25), Some(100)));
+        assert_eq!(asked.lock().iter().filter(|t| *t == "/library/scan").count(), 3);
+    }
+
     /// With ampd nothing is loaded, and everything still has an answer.
     #[test]
     fn with_ampd_the_maps_stay_empty_and_questions_are_passed_on() {
@@ -2746,9 +2824,10 @@ mod tests {
         assert!(albums[0].cover_art.as_deref().is_some_and(|c| c.ends_with("/album:12")));
 
         // One question for the list, however many artists there are.
-        let before = asked.lock().len();
+        let lists = || asked.lock().iter().filter(|t| t.contains("artist")).count();
+        let before = lists();
         let artists = library.list_artists().unwrap();
-        assert_eq!((artists.len(), artists[0].1, asked.lock().len() - before), (1, 3, 1));
+        assert_eq!((artists.len(), artists[0].1, lists() - before), (1, 3, 1));
 
         let id = crate::data::Identifier::Numeric(7);
         assert_eq!(library.get_artist_by_id(&id).unwrap().name, "The Beatles");

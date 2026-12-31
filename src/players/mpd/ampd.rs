@@ -42,6 +42,65 @@ pub struct Status {
     pub generation: String,
 }
 
+/// What ampd's scan does and how far it is.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Scan {
+    pub running: bool,
+    pub files_found: usize,
+    /// All folders are looked through; `files_found` is final.
+    pub counted: bool,
+    pub to_read: usize,
+    pub read: usize,
+    /// None while it is not known how many files there are.
+    pub percent: Option<f32>,
+    pub remaining_s: Option<u64>,
+    pub folder: Option<String>,
+    pub song: Option<ScanSong>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ScanSong {
+    pub path: String,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+}
+
+impl Scan {
+    /// Files that need nothing more.
+    pub fn done(&self) -> usize {
+        self.files_found.saturating_sub(self.to_read.saturating_sub(self.read))
+    }
+
+    /// One line for the list of background jobs.
+    pub fn describe(&self) -> String {
+        let mut text = if self.counted {
+            format!("Reading tags, {} of {} files", self.read, self.to_read)
+        } else {
+            format!("Looking for music, {} files found", self.files_found)
+        };
+        if let Some(s) = self.remaining_s {
+            text += &match s.div_ceil(60) {
+                m @ 0..=90 => format!(", about {m} min left"),
+                m => format!(", about {:.1} h left", m as f64 / 60.0),
+            };
+        }
+        let now = match &self.song {
+            Some(song) if self.counted => {
+                let names: Vec<&str> = [&song.artist, &song.album, &song.title].into_iter().flatten().map(String::as_str).collect();
+                Some(if names.is_empty() { song.path.clone() } else { names.join(" - ") })
+            }
+            _ => self.folder.clone().filter(|f| !f.is_empty()),
+        };
+        if let Some(now) = now {
+            text += &format!(": {now}");
+        }
+        text
+    }
+}
+
 #[derive(Deserialize)]
 struct AlbumEntry {
     id: String,
@@ -216,7 +275,7 @@ impl AmpdLibrary {
 
     fn call(&self, path: &str, query: &[(&str, &str)]) -> Result<ureq::Response, Failure> {
         let mut request = self.agent.get(&format!("{}{}", self.base, path));
-        if path == "/library" {
+        if path == "/library" || path == "/library/scan" {
             request = request.timeout(STATUS_TIMEOUT);
         }
         for (key, value) in query {
@@ -253,6 +312,10 @@ impl AmpdLibrary {
     /// None if ampd does not answer.
     pub fn status(&self) -> Option<Status> {
         self.get("/library", &[]).map_err(|e| warn!("ampd: {}", LibraryError::from(e))).ok()
+    }
+
+    pub fn scan(&self) -> Result<Scan, LibraryError> {
+        Ok(self.get("/library/scan", &[])?)
     }
 
     /// All albums, with the number of their tracks but not the tracks.
@@ -416,7 +479,10 @@ pub(super) mod tests {
                 let body = String::from_utf8(body).unwrap();
                 let target = first.split(' ').nth(1).unwrap().to_string();
                 log.lock().push(target.clone());
+                let scans = log.lock().iter().filter(|t| *t == "/library/scan").count();
                 let (status, answer) = match target.as_str() {
+                    "/library/scan" if scans > 2 => (200, r#"{"running":false,"files_found":0,"reading":[],"last":{"added":1}}"#.into()),
+                    "/library/scan" => (200, r#"{"running":true,"started":1,"files_found":100,"counted":true,"to_read":90,"read":15,"unreadable":0,"percent":25.0,"remaining_s":7300,"folder":null,"reading":["x"],"song":{"path":"p","title":"SOS","artist":"ABBA","album":"Gold"},"last":null}"#.into()),
                     "/library" => (200, r#"{"albums":11,"artists":22,"tracks":33,"scanning":false,"version":"v5","generation":"g1"}"#.into()),
                     "/albums/12" => (200, format!(r#"{{{ALBUM},"tracks":[{TRACK}]}}"#)),
                     "/albums/12/cover" => (200, "\u{7f}picture".into()),
@@ -537,6 +603,16 @@ pub(super) mod tests {
         assert!(!asked.lock().iter().any(|t| t.starts_with("/albums")));
         assert_eq!(library.albums_of_genre("rock").len(), 1);
         assert!(asked.lock().iter().any(|t| t == "/albums?genre=Rock"));
+    }
+
+    #[test]
+    fn a_scan_is_described_in_a_line() {
+        let (library, ..) = library();
+        let scan = library.scan().unwrap();
+        assert_eq!((scan.done(), scan.percent), (25, Some(25.0)));
+        assert_eq!(scan.describe(), "Reading tags, 15 of 90 files, about 2.0 h left: ABBA - Gold - SOS");
+        let counting = Scan { files_found: 7, folder: Some("nas/ABBA".into()), ..Scan::default() };
+        assert_eq!(counting.describe(), "Looking for music, 7 files found: nas/ABBA");
     }
 
     #[test]

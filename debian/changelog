@@ -10,6 +10,8 @@ hifiberry-audiocontrol (0.27.0) trixie; urgency=medium
   * After a lost connection the player looks again whether it now talks to
     MPD or to ampd. The lists of artists and albums answer 503 while a
     library cannot be read, instead of an empty list.
+  * A scan of ampd is a background job with percentage, remaining time and
+    the song being read, and sends database_updating events with them.
 
  -- HiFiBerry <support@hifiberry.com>  Thu, 31 Dec 2026 05:24:45 +0000
 

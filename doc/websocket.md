@@ -364,7 +364,8 @@ the common `player_id` still refers to the event's source.
 ### `database_updating`
 
 Sent while a player's library is being scanned. All four payload fields are
-optional.
+optional. While ampd scans, it is sent about every three seconds, without
+`percentage` until the number of files is known, and with 100 at the end.
 
 ```json
 {

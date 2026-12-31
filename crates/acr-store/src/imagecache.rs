@@ -855,7 +855,7 @@ impl ImageCache {
     /// whole decode/scale/encode inline, so reaching it through `get_image_cache()`
     /// pins the process-wide mutex for hundreds of milliseconds. The module-level
     /// [`get_or_create_variant`] does the same work while taking the lock only for the
-    /// short I/O steps, and is what the API and the pre-warm job call. This method
+    /// short I/O steps, and is what the API calls. This method
     /// stays for callers that already own an `ImageCache` of their own — the tests do.
     pub fn get_or_create_variant<P: AsRef<Path>>(
         &self,
@@ -893,6 +893,16 @@ impl ImageCache {
             }
             Err(e) => Err(format!("Failed to resize {}: {}", base_str, e)),
         }
+    }
+
+    /// The names, without extension, of all images in the folder of `base`.
+    fn stems_beside(&self, base: &str) -> Result<Vec<String>, String> {
+        if !self.is_enabled() {
+            return Err("Image cache is disabled".to_string());
+        }
+        let dir = self.get_full_path(Path::new(base).parent().unwrap_or(Path::new("")));
+        let Ok(entries) = read_dir(dir) else { return Ok(Vec::new()) };
+        Ok(entries.flatten().filter_map(|e| Some(e.path().file_stem()?.to_str()?.to_string())).collect())
     }
 
     /// Delete every variant of one original. Called whenever the original changes.
@@ -1214,7 +1224,7 @@ pub fn get_image_with_mime_type<P: AsRef<Path>>(base_path: P) -> Result<(Vec<u8>
 
 /// Get a downscaled version of a cached image, generating it on first use.
 ///
-/// This is the variant path the API handlers and the pre-warm job use, and it
+/// This is the variant path the API handlers use, and it
 /// deliberately does **not** delegate to `ImageCache::get_or_create_variant`.
 /// `get_image_cache()` hands out a guard on one process-wide mutex, and a guard
 /// passed straight into that method would live for the whole call — decode, scale
@@ -1259,6 +1269,75 @@ pub fn get_or_create_variant<P: AsRef<Path>>(base_path: P, size: u32) -> Result<
         }
         Err(e) => Err(format!("Failed to resize {}: {}", base_str, e)),
     }
+}
+
+/// What [`prepare_variants`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prepared {
+    /// Nothing: all there is to make was there.
+    Already,
+    Made,
+    NoOriginal,
+    /// The original is damaged, too large or of an unknown kind.
+    Unusable,
+}
+
+/// Make those of `sizes` that are missing, decoding the original once.
+///
+/// If there is no original, `fetch` is asked for it. It is then *not* stored,
+/// unless it is needed because it is no larger than one of the sizes: the
+/// originals of a whole library are gigabytes, too much to
+/// put on an SD card for somebody who may never open most of the albums. Opening one
+/// stores it.
+///
+/// An error means that `fetch` failed or that nothing can be stored, and says
+/// nothing about this one image.
+///
+/// As in [`get_or_create_variant`], the lock is not held during the work.
+pub fn prepare_variants(
+    base: &str,
+    sizes: &[u32],
+    fetch: impl FnOnce() -> Result<Option<(Vec<u8>, String)>, String>,
+) -> Result<Prepared, String> {
+    let variant = |size: u32| acr_images::imageresize::variant_stem(base, size);
+    let there = get_image_cache().stems_beside(base)?;
+    let missing: Vec<u32> = sizes
+        .iter()
+        .copied()
+        .filter(|size| !there.iter().any(|stem| Path::new(&variant(*size)).ends_with(stem)))
+        .collect();
+    if missing.is_empty() {
+        return Ok(Prepared::Already);
+    }
+
+    let stored = get_image_with_mime_type(base).ok();
+    let fetched = stored.is_none();
+    let (original, mime) = match stored {
+        Some(found) => found,
+        None => match fetch()? {
+            Some(found) => found,
+            None => return Ok(Prepared::NoOriginal),
+        },
+    };
+    // Storing an original drops its variants, so all are made again then.
+    let wanted = if fetched { sizes } else { &missing[..] };
+    let made = match acr_images::imageresize::resize_all(&original, wanted) {
+        Ok(made) => made,
+        Err(e) => {
+            debug!("Failed to resize {}: {}", base, e);
+            return Ok(Prepared::Unusable);
+        }
+    };
+    if made.is_empty() && !fetched {
+        return Ok(Prepared::Already);
+    }
+    if fetched && made.len() < wanted.len() {
+        store_image_from_data(base, original, mime)?;
+    }
+    for (size, data, mime) in made {
+        store_image_from_data(variant(size), data, mime)?;
+    }
+    Ok(Prepared::Made)
 }
 
 /// Delete every generated variant in the cache.
@@ -1822,6 +1901,54 @@ mod tests {
             .get_or_create_variant("albums/artist/album/cover", 200)
             .unwrap();
         assert_eq!(again, sentinel, "a second call must serve the stored file, not re-encode");
+    }
+
+    /// A square opaque PNG.
+    fn square(edge: u32) -> (Vec<u8>, String) {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(edge, edge, image::Rgb([1, 2, 3])))
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        (buf.into_inner(), "image/png".to_string())
+    }
+
+    #[test]
+    #[serial]
+    fn variants_are_prepared_without_keeping_a_large_original() {
+        init_test_attribute_cache();
+        let temp_dir = TempDir::new().unwrap();
+        ImageCache::initialize(temp_dir.path()).unwrap();
+        let files = |album: &str| {
+            let mut names: Vec<String> = read_dir(temp_dir.path().join("albums/a").join(album))
+                .map(|dir| dir.flatten().map(|e| e.file_name().into_string().unwrap()).collect())
+                .unwrap_or_default();
+            names.sort();
+            names
+        };
+        let unasked = || -> Result<Option<(Vec<u8>, String)>, String> { panic!("must not be fetched") };
+        let sizes = [140, 200, 280];
+
+        assert_eq!(prepare_variants("albums/a/large/cover", &sizes, || Ok(Some(square(300)))), Ok(Prepared::Made));
+        assert_eq!(files("large"), ["cover@140.jpg", "cover@200.jpg", "cover@280.jpg"]);
+        assert_eq!(prepare_variants("albums/a/large/cover", &sizes, unasked), Ok(Prepared::Already));
+
+        // 280 is answered with the original, which must be there for that.
+        assert_eq!(prepare_variants("albums/a/small/cover", &sizes, || Ok(Some(square(250)))), Ok(Prepared::Made));
+        assert_eq!(files("small"), ["cover.png", "cover@140.jpg", "cover@200.jpg"]);
+        assert_eq!(prepare_variants("albums/a/small/cover", &sizes, unasked), Ok(Prepared::Already));
+
+        // Only what is missing is made again.
+        let kept = temp_dir.path().join("albums/a/small/cover@140.jpg");
+        std::fs::write(&kept, b"kept").unwrap();
+        std::fs::remove_file(temp_dir.path().join("albums/a/small/cover@200.jpg")).unwrap();
+        assert_eq!(prepare_variants("albums/a/small/cover", &sizes, unasked), Ok(Prepared::Made));
+        assert_eq!(std::fs::read(&kept).unwrap(), b"kept");
+
+        assert_eq!(prepare_variants("albums/a/bare/cover", &sizes, || Ok(None)), Ok(Prepared::NoOriginal));
+        assert!(prepare_variants("albums/a/away/cover", &sizes, || Err("away".into())).is_err());
+        let odd = || Ok(Some((b"odd".to_vec(), "image/png".into())));
+        assert_eq!(prepare_variants("albums/a/odd/cover", &sizes, odd), Ok(Prepared::Unusable));
+        assert!(files("bare").is_empty() && files("away").is_empty() && files("odd").is_empty());
     }
 
     #[test]

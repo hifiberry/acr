@@ -4494,7 +4494,7 @@ Reported by the metadata daemon, under `/api/metadata/background/jobs`:
 
 Reported by the player daemon, under `/api/audiocontrol/background/jobs`:
 - `MPD Load Data` and `MPD Process Songs`: an MPD library scan, in its two phases
-- `Cover Art Thumbnail Generation` (id `imagecache_prewarm`): pre-generates the configured thumbnail sizes
+- `Cover Art Thumbnail Generation` (id `imagecache_prewarm`): pre-generates the configured thumbnail sizes. With ampd it covers the whole library, about 35 KB per album, unless less than 1 GB is free; with MPD only covers that were opened before
 
 `Image Variant Purge` (id `imagecache_purge`) can appear under either: both daemons keep an image cache, and each purges its own when its size ladder changes.
 

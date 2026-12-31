@@ -2788,6 +2788,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(ampd_scan)]
     fn a_refresh_while_ampd_is_away_does_not_lose_it() {
         let (address, _) = crate::players::mpd::ampd::tests::stand_in();
         let mut library = library_at(&address);
@@ -2801,6 +2802,7 @@ mod tests {
 
     /// Right after a boot, with a slow disk, it can take ampd long to answer.
     #[test]
+    #[serial_test::serial(ampd_scan)]
     fn ampd_gets_time_to_answer_before_the_library_is_loaded_over_mpd() {
         let (address, asked) = crate::players::mpd::ampd::tests::stand_in_after(3);
         let library = library_at(&address);
@@ -2816,6 +2818,7 @@ mod tests {
 
     /// The web server keeps these answers until the library changes.
     #[test]
+    #[serial_test::serial(ampd_scan)]
     fn genre_lists_that_cannot_be_read_are_errors() {
         let (address, _) = crate::players::mpd::ampd::tests::stand_in();
         let library = library_at(&address);
@@ -2829,6 +2832,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(ampd_scan)]
     fn a_change_to_ampd_is_noticed_when_the_connection_is_back() {
         let (address, _) = crate::players::mpd::ampd::tests::stand_in();
         let library = library_at(&address);
@@ -2841,6 +2845,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(ampd_scan)]
     fn a_list_ampd_cannot_give_is_an_error() {
         let address = crate::players::mpd::ampd::tests::stranger("HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n");
         let (ampd, status, _) = crate::players::mpd::ampd::tests::library();
@@ -2850,7 +2855,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(ampd_scan)]
     fn a_scan_of_ampd_is_a_background_job_until_it_ends() {
+        // Serial with all that find ampd scanning: the list of jobs is global.
         let (ampd, status, asked) = crate::players::mpd::ampd::tests::library();
         let library = library_at("");
         assert!(!library.follow_scan(), "MPD says no more than that it scans");
@@ -2869,6 +2876,7 @@ mod tests {
 
     /// With ampd nothing is loaded, and everything still has an answer.
     #[test]
+    #[serial_test::serial(ampd_scan)]
     fn with_ampd_the_maps_stay_empty_and_questions_are_passed_on() {
         let (ampd, status, asked) = crate::players::mpd::ampd::tests::library();
         let library = MPDLibrary { enhance_metadata: false, ..MPDLibrary::new() };

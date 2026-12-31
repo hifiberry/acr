@@ -2255,6 +2255,9 @@ A size larger than the top rung, or larger than the image itself, returns the
 original: acr never upscales. A size that is not a positive integer is a
 `400`, not a silent fallback.
 
+An album without a cover is a `404` with `Cache-Control: public, max-age=300`:
+looking for one is slow, and a client need not ask again on every visit.
+
 Responses carry an `ETag` and honour `If-None-Match` with a `304`. The
 `Cache-Control` header depends on the identifier: `album:` art does not
 change under a given album id, so those responses get

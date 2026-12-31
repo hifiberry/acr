@@ -1,8 +1,10 @@
-use rocket::http::{Header, Status};
+use rocket::http::{ContentType, Header, Status};
 use rocket::request::Request;
 use rocket::response::{self, Responder, Response};
 use rocket::serde::json::Json;
 use serde::Serialize;
+use std::io::{Cursor, Read};
+use std::sync::Arc;
 
 /// Build the weak validator for a list endpoint at a given library version.
 ///
@@ -35,6 +37,8 @@ pub fn matches(if_none_match: Option<&str>, etag: &str) -> bool {
 pub enum Validated<T> {
     Body(Json<T>, Option<String>),
     NotModified(String),
+    /// JSON that was compressed before, for a client that takes it so or not.
+    Packed { body: Arc<[u8]>, etag: String, gzip: bool },
 }
 
 /// Fast-path check: does the client's `If-None-Match` already match this
@@ -101,12 +105,33 @@ impl<'r, T: Serialize> Responder<'r, 'static> for Validated<T> {
                 // so a cache must not reuse it for a request that arrived
                 // with a different one.
                 build.header(Header::new("Vary", "X-Forwarded-Prefix"));
+                build.header_adjoin(Header::new("Vary", "Accept-Encoding"));
+                build.ok()
+            }
+            Validated::Packed { body, etag, gzip } => {
+                let mut build = Response::build();
+                build
+                    .header(ContentType::JSON)
+                    .header(Header::new("ETag", etag))
+                    .header(Header::new("Vary", "X-Forwarded-Prefix"))
+                    .header_adjoin(Header::new("Vary", "Accept-Encoding"));
+                if gzip {
+                    build.header(Header::new("Content-Encoding", "gzip")).sized_body(body.len(), Cursor::new(body));
+                } else {
+                    let mut plain = Vec::new();
+                    flate2::read::GzDecoder::new(&body[..]).read_to_end(&mut plain).map_err(|e| {
+                        log::error!("a kept list cannot be read: {}", e);
+                        Status::InternalServerError
+                    })?;
+                    build.sized_body(plain.len(), Cursor::new(plain));
+                }
                 build.ok()
             }
             Validated::NotModified(etag) => Response::build()
                 .status(Status::NotModified)
                 .header(Header::new("ETag", etag))
                 .header(Header::new("Vary", "X-Forwarded-Prefix"))
+                .header_adjoin(Header::new("Vary", "Accept-Encoding"))
                 .ok(),
         }
     }
@@ -203,7 +228,6 @@ mod tests {
     }
 
     use rocket::local::blocking::Client;
-    use rocket::http::ContentType;
 
     #[rocket::get("/list")]
     fn body_route() -> Validated<Vec<u32>> {

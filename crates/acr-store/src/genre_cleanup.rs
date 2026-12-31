@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::fs;
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,8 @@ pub struct GenreCleanup {
     system_config_path: Option<PathBuf>,
     /// User config path (for read/write)
     pub user_path: PathBuf,
+    /// How often it was read again
+    reloads: u32,
 }
 
 // Global instance
@@ -106,6 +109,7 @@ impl GenreCleanup {
             effective_config: effective,
             system_config_path,
             user_path,
+            reloads: 0,
         }
     }
 
@@ -184,6 +188,16 @@ impl GenreCleanup {
         result
     }
 
+    /// The same after a restart, but never again once the configuration was
+    /// changed, even if that is taken back.
+    fn tag(&self) -> String {
+        let mappings: BTreeMap<_, _> = self.mapping_lowercase.iter().collect();
+        let ignored: BTreeSet<_> = self.ignore_set.iter().collect();
+        let mut hasher = DefaultHasher::new();
+        (mappings, ignored).hash(&mut hasher);
+        format!("{:08x}.{}", hasher.finish() as u32, self.reloads)
+    }
+
     /// Reload from the same paths (re-reads system and user config files)
     fn reload(&mut self) {
         let system_config = self.system_config_path.as_ref().and_then(|p| {
@@ -209,6 +223,7 @@ impl GenreCleanup {
             .map(|(k, v)| (k.to_lowercase(), v.clone()))
             .collect();
         self.effective_config = effective;
+        self.reloads += 1;
     }
 }
 
@@ -302,6 +317,13 @@ pub fn get_genre_cleanup() -> parking_lot::MutexGuard<'static, Option<GenreClean
 pub fn get_effective_config() -> Option<GenreConfig> {
     let guard = GENRE_CLEANUP.lock();
     guard.as_ref().map(|c| c.effective_config.clone())
+}
+
+/// Names the mappings and ignored genres in use, for the validator of a list
+/// that was made with them. Empty without any configuration.
+pub fn genre_config_tag() -> String {
+    let guard = GENRE_CLEANUP.lock();
+    guard.as_ref().map(GenreCleanup::tag).unwrap_or_default()
 }
 
 /// Returns the user config from disk (what the user has explicitly set)
@@ -438,6 +460,32 @@ pub fn clean_genre_global(genre: &str) -> Option<String> {
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
+
+    /// A list may be built while the configuration changes, and be kept under
+    /// the tag from before. Taking the change back must not bring it back.
+    #[test]
+    fn a_tag_does_not_come_back() {
+        let mut cleanup = GenreCleanup::from_configs(None, None, None, PathBuf::from("/nonexistent"));
+        let before = cleanup.tag();
+        cleanup.reload();
+        assert_ne!(cleanup.tag(), before);
+    }
+
+    #[test]
+    fn the_tag_names_the_configuration() {
+        let with = |mappings: &[(&str, &str)], ignore: &[&str]| {
+            let config = GenreConfig {
+                comment: None,
+                mappings: mappings.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                ignore: ignore.iter().map(|s| s.to_string()).collect(),
+            };
+            GenreCleanup::from_configs(Some(config), None, None, PathBuf::from("/nonexistent")).tag()
+        };
+        let one = with(&[("a", "Rock"), ("b", "Jazz"), ("c", "Pop")], &["x", "y"]);
+        assert_eq!(one, with(&[("c", "Pop"), ("b", "Jazz"), ("a", "Rock")], &["y", "x"]));
+        assert_ne!(one, with(&[("a", "Rock"), ("b", "Jazz"), ("c", "Rock")], &["x", "y"]));
+        assert_ne!(one, with(&[("a", "Rock"), ("b", "Jazz"), ("c", "Pop")], &["x"]));
+    }
     use std::io::Write;
 
     #[test]

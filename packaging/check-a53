@@ -1,0 +1,42 @@
+#!/usr/bin/perl
+# usage: objdump -d PROGRAM | packaging/check-a53
+#
+# The processor of a Raspberry Pi 3 (Cortex-A53) can load from a wrong address
+# if ADRP is one of the last two instructions of a 4 kB page and certain loads
+# and stores follow: ARM's erratum 843419. Linkers can avoid that, but GNU ld
+# 2.44 misses some of these places. Where they are depends on the layout of the
+# program, so they come and go with any change. Fails if there is one.
+use strict;
+use warnings;
+
+my (@code, $found);
+my $memory = qr/^(?:ld|st)/;
+my $branch = qr/^(?:b|bl|br|blr|ret|cbz|cbnz|tbz|tbnz|b\..*)$/;
+
+sub check {
+    my ($page, @next) = @_;
+    return unless $page->[1] eq 'adrp' && $page->[0] % 4096 >= 0xff8;
+    my ($base) = $page->[2] =~ /^(x\d+)/ or return;
+    # Loaded anew, it is another address.
+    return if $next[0][1] !~ $memory || $next[0][1] =~ /^ld/ && $next[0][2] =~ /^(?:\w+, )?$base,/;
+    for my $i (1, 2) {
+        return if $i == 2 && ($next[1][1] =~ $branch || $next[1][2] =~ /^$base,/);
+        next unless $next[$i][1] =~ $memory && $next[$i][2] =~ /\[$base(?:, #\w+)?\](?:\s|$)/;
+        printf "%x: %s\n", $page->[0], join '; ', map { "$_->[1] $_->[2]" } $page, @next[0 .. $i];
+        $found++;
+        return;
+    }
+}
+
+my $lines = 0;
+while (<STDIN>) {
+    /^\s+([0-9a-f]+):\s+(?:[0-9a-f]{8}\s+)?(\S+)\s*(.*?)\s*$/ or next;
+    $lines++;
+    push @code, [hex $1, $2, $3];
+    next if @code < 4;
+    check(@code);
+    shift @code;
+}
+die "no ARM code to check\n" unless $lines > 1000;
+die "$found places can fail on a Cortex-A53 (erratum 843419)\n" if $found;
+print "no places that fail on a Cortex-A53\n";

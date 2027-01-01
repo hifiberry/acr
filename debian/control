@@ -2,7 +2,7 @@ Source: hifiberry-audiocontrol
 Section: utils
 Priority: optional
 Maintainer: HiFiBerry <info@hifiberry.com>
-Build-Depends: debhelper-compat (= 13), curl, ca-certificates, pkgconf, libssl-dev, libdbus-1-dev, libasound2-dev
+Build-Depends: debhelper-compat (= 13), curl, ca-certificates, pkgconf, libssl-dev, libdbus-1-dev, libasound2-dev, lld [arm64]
 Standards-Version: 4.5.1
 Homepage: https://github.com/hifiberry/acr
 

@@ -15,6 +15,14 @@ export CARGO_BUILD_JOBS = 1
 export CARGO_INCREMENTAL = 0
 export RUST_BACKTRACE = 0
 
+include /usr/share/dpkg/architecture.mk
+
+# The processor of the Raspberry Pi 3 and Zero 2 W needs a fix by the linker,
+# and GNU ld misses some of the places, see packaging/check-a53.
+ifeq ($(DEB_HOST_ARCH),arm64)
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--fix-cortex-a53-843419
+endif
+
 %:
 	dh $@
 
@@ -192,6 +200,19 @@ override_dh_installsystemd:
 override_dh_strip:
 	# Skip debug symbol extraction - don't create dbgsym package
 	dh_strip --no-automatic-dbgsym
+ifeq ($(DEB_HOST_ARCH),arm64)
+	# The programs as they are shipped; the scripts among them are left out.
+	@set -e; checked=0; \
+	for p in debian/hifiberry-audiocontrol/usr/bin/*; do \
+	  [ "$$(head -c 4 "$$p" | tail -c 3)" = ELF ] || continue; \
+	  echo "$$p:"; \
+	  $(DEB_HOST_GNU_TYPE)-objdump -d "$$p" > debian/check-a53.dis; \
+	  packaging/check-a53 < debian/check-a53.dis; \
+	  checked=$$((checked + 1)); \
+	done; \
+	rm -f debian/check-a53.dis; \
+	[ $$checked -gt 0 ] || { echo "ERROR: no program to check" >&2; exit 1; }
+endif
 
 # Check the GENERATED maintainer scripts, not just the ones in debian/.
 #

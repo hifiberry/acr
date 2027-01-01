@@ -10,13 +10,11 @@
             "event-logger": {
                 "enabled": true,
                 "event_types": [
-                    "state",
-                    "song",
-                    "loop",
-                    "capabilities",
-                    "position",
-                    "song_information_update",
-                    "state_changed"
+                    "state_changed",
+                    "song_changed",
+                    "loop_mode_changed",
+                    "capabilities_changed",
+                    "song_information_update"
                 ],
                 "log_level": "info",
                 "only_active": false

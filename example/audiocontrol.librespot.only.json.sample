@@ -6,7 +6,7 @@
         {
             "event-logger": {
                 "enabled": true,
-                "event_types": ["state", "song", "state_changed"],
+                "event_types": ["state_changed", "song_changed"],
                 "log_level": "info",
                 "only_active": false
             }

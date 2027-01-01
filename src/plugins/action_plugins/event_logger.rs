@@ -403,3 +403,42 @@ impl Clone for EventLogger {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{LoopMode, PlaybackState, PlayerCapabilitySet, PlayerSource};
+
+    /// The shipped filter must use the names `get_event_type` returns. A name
+    /// that matches no event is not an error, it just never logs anything.
+    #[test]
+    fn shipped_config_logs_the_events_it_names() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../../configs/audiocontrol.json")).unwrap();
+        let types: HashSet<String> = config["action_plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|plugin| plugin.get("event-logger"))
+            .and_then(|logger| logger["event_types"].as_array())
+            .unwrap()
+            .iter()
+            .map(|t| t.as_str().unwrap().to_string())
+            .collect();
+        let logger = EventLogger::with_config(false, LogLevel::Info, Some(types));
+
+        let source = PlayerSource::new("test".to_string(), "test".to_string());
+        let events = [
+            PlayerEvent::StateChanged { source: source.clone(), state: PlaybackState::Playing },
+            PlayerEvent::SongChanged { source: source.clone(), song: None },
+            PlayerEvent::LoopModeChanged { source: source.clone(), mode: LoopMode::None },
+            PlayerEvent::CapabilitiesChanged { source, capabilities: PlayerCapabilitySet::empty() },
+        ];
+        let dropped: Vec<&str> = events
+            .iter()
+            .map(EventLogger::get_event_type)
+            .filter(|name| !logger.should_log_event_type(name))
+            .collect();
+        assert!(dropped.is_empty(), "not logged: {dropped:?}");
+    }
+}

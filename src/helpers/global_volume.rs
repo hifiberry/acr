@@ -22,6 +22,33 @@ static GLOBAL_VOLUME_CONTROL: OnceCell<Arc<Mutex<Box<dyn VolumeControl + Send + 
 /// call the public helpers below.
 static MUTE_STATE: Mutex<Option<f64>> = Mutex::new(None);
 
+/// Pause between two attempts to read the sound card from the configurator API
+#[cfg(all(feature = "alsa", not(windows)))]
+const AUTO_DETECT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Call `attempt` until it succeeds, pausing for `interval` in between.
+///
+/// Gives up with the last error once `window` has passed, but never before
+/// `min_attempts` calls: an attempt can itself take long to time out.
+#[cfg(all(feature = "alsa", not(windows)))]
+fn retry_until<T, E>(
+    window: std::time::Duration,
+    interval: std::time::Duration,
+    min_attempts: usize,
+    mut attempt: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    let start = std::time::Instant::now();
+    let mut attempts = 0;
+    loop {
+        let result = attempt();
+        attempts += 1;
+        if result.is_ok() || (attempts >= min_attempts && start.elapsed() >= window) {
+            return result;
+        }
+        std::thread::sleep(interval);
+    }
+}
+
 /// Initialize the global volume control from configuration
 pub fn initialize_volume_control(config: &Value) {
     info!("Initializing volume control from configuration");
@@ -89,7 +116,7 @@ pub fn initialize_volume_control(config: &Value) {
 
                 // Auto-detect device and control name from configurator API if not provided
                 let (final_device, final_control_name) = if device.is_empty() || control_name.is_empty() {
-                    info!("Auto-detecting ALSA volume settings from configurator API (device='{}', control_name='{}')", device, control_name);
+                    info!("Auto-detecting ALSA volume settings (device='{}', control_name='{}')", device, control_name);
                     
                     // Get retry configuration from volume config or use defaults
                     let retry_count = volume_config
@@ -102,61 +129,58 @@ pub fn initialize_volume_control(config: &Value) {
                         .and_then(|v| v.as_u64())
                         .unwrap_or(10);
                     
-                    // Attempt to get system info with retries
+                    // Ask often but keep the configured total: at boot the API
+                    // usually answers a few seconds after we start.
+                    let window = std::time::Duration::from_secs(
+                        retry_delay_seconds.saturating_mul(retry_count as u64));
+                    let answer = match configurator::boot_soundcard(configurator::BOOT_SOUNDCARD_FILE) {
+                        Some(info) => Ok(info),
+                        None => retry_until(window, AUTO_DETECT_POLL_INTERVAL, retry_count + 1,
+                                            configurator::get_system_info),
+                    };
+
                     let mut last_error = String::new();
                     let mut result: Option<(String, String)> = None;
-                    
-                    for attempt in 0..=retry_count {
-                        if attempt > 0 {
-                            info!("Retrying auto-detection after {} seconds (attempt {}/{})", retry_delay_seconds, attempt + 1, retry_count + 1);
-                            std::thread::sleep(std::time::Duration::from_secs(retry_delay_seconds));
-                        }
-                        
-                        match configurator::get_system_info() {
-                            Ok(system_info) => {
-                                let auto_device = if device.is_empty() {
-                                    if let Some(soundcard) = &system_info.soundcard {
-                                        if let Some(hw_index) = soundcard.hardware_index {
-                                            format!("hw:{}", hw_index)
-                                        } else {
-                                            "default".to_string()
-                                        }
+
+                    match answer {
+                        Ok(system_info) => {
+                            let auto_device = if device.is_empty() {
+                                if let Some(soundcard) = &system_info.soundcard {
+                                    if let Some(hw_index) = soundcard.hardware_index {
+                                        format!("hw:{}", hw_index)
                                     } else {
                                         "default".to_string()
                                     }
                                 } else {
-                                    device.to_string()
-                                };
+                                    "default".to_string()
+                                }
+                            } else {
+                                device.to_string()
+                            };
 
-                                let auto_control_name = if control_name.is_empty() {
-                                    if let Some(soundcard) = &system_info.soundcard {
-                                        if let Some(vol_control) = &soundcard.volume_control {
-                                            vol_control.clone()
-                                        } else {
-                                            "Master".to_string()
-                                        }
+                            let auto_control_name = if control_name.is_empty() {
+                                if let Some(soundcard) = &system_info.soundcard {
+                                    if let Some(vol_control) = &soundcard.volume_control {
+                                        vol_control.clone()
                                     } else {
                                         "Master".to_string()
                                     }
                                 } else {
-                                    control_name.to_string()
-                                };
-
-                                info!("Auto-detected ALSA volume settings from configurator API: device='{}', control='{}'", auto_device, auto_control_name);
-                                result = Some((auto_device, auto_control_name));
-                                break;
-                            }
-                            Err(e) => {
-                                last_error = e.to_string();
-                                if attempt < retry_count {
-                                    warn!("Failed to get system info from configurator API (attempt {}/{}): {}. Retrying...", attempt + 1, retry_count + 1, e);
-                                } else {
-                                    warn!("Failed to get system info from configurator API after {} attempts: {}", retry_count + 1, e);
+                                    "Master".to_string()
                                 }
-                            }
+                            } else {
+                                control_name.to_string()
+                            };
+
+                            info!("Auto-detected ALSA volume settings: device='{}', control='{}'", auto_device, auto_control_name);
+                            result = Some((auto_device, auto_control_name));
+                        }
+                        Err(e) => {
+                            warn!("Failed to get system info from configurator API: {}", e);
+                            last_error = e;
                         }
                     }
-                    
+
                     // Check if we got a result from the retry loop
                     if let Some((detected_device, detected_control)) = result {
                         (detected_device, detected_control)
@@ -165,7 +189,7 @@ pub fn initialize_volume_control(config: &Value) {
                         // If both device and control_name were empty (auto-detection requested)
                         // and API fails after all retries, disable volume control
                         if device.is_empty() && control_name.is_empty() {
-                            error!("Auto-detection failed after {} retries and no manual configuration provided. Disabling volume control.", retry_count + 1);
+                            error!("Auto-detection failed and no manual configuration provided. Disabling volume control.");
                             let mut dummy_control = DummyVolumeControl::new(
                                 "auto_detection_failed".to_string(),
                                 format!("Auto-detection Failed ({})", last_error),
@@ -514,6 +538,63 @@ mod tests {
     use super::*;
     use serde_json::json;
     use serial_test::serial;
+
+    #[cfg(all(feature = "alsa", not(windows)))]
+    mod retry {
+        use super::super::retry_until;
+        use std::time::{Duration, Instant};
+
+        #[test]
+        fn returns_as_soon_as_an_attempt_succeeds() {
+            let start = Instant::now();
+            let mut calls = 0;
+            let result: Result<i32, &str> =
+                retry_until(Duration::from_secs(20), Duration::from_millis(5), 3, || {
+                    calls += 1;
+                    if calls < 4 { Err("not yet") } else { Ok(7) }
+                });
+            assert_eq!(result, Ok(7));
+            assert_eq!(calls, 4);
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+
+        #[test]
+        fn keeps_trying_for_the_whole_window() {
+            let start = Instant::now();
+            let mut calls = 0;
+            let result: Result<(), i32> =
+                retry_until(Duration::from_millis(60), Duration::from_millis(5), 1, || {
+                    calls += 1;
+                    Err(calls)
+                });
+            assert!(start.elapsed() >= Duration::from_millis(60));
+            assert!(calls > 1);
+            assert_eq!(result, Err(calls));
+        }
+
+        #[test]
+        fn slow_attempts_still_get_the_minimum_number_of_tries() {
+            let mut calls = 0;
+            let result: Result<(), &str> =
+                retry_until(Duration::from_millis(1), Duration::from_millis(1), 3, || {
+                    calls += 1;
+                    std::thread::sleep(Duration::from_millis(5));
+                    Err("timeout")
+                });
+            assert_eq!(result, Err("timeout"));
+            assert_eq!(calls, 3);
+        }
+
+        #[test]
+        fn zero_retries_means_one_attempt() {
+            let mut calls = 0;
+            let _: Result<(), ()> = retry_until(Duration::ZERO, Duration::from_secs(9), 1, || {
+                calls += 1;
+                Err(())
+            });
+            assert_eq!(calls, 1);
+        }
+    }
 
     // Since GLOBAL_VOLUME_CONTROL is a OnceCell, we can only set it once per test run
     // These tests demonstrate the functionality but may interfere with each other

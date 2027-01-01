@@ -1,0 +1,57 @@
+#!/usr/bin/perl
+# usage: objdump -d PROGRAM | packaging/check-a53
+#
+# The processor of a Raspberry Pi 3 (Cortex-A53) can load from a wrong address
+# if ADRP is one of the last two instructions of a 4 kB page and certain loads
+# and stores follow: ARM's erratum 843419. Linkers can avoid that, but GNU ld
+# 2.44 misses some of these places. Where they are depends on the layout of the
+# program, so they come and go with any change. Fails if there is one.
+use strict;
+use warnings;
+
+my (@code, $found);
+my $memory = qr/^(?:ld|st)/;
+my $branch = qr/^(?:b|bl|br|blr|ret|cbz|cbnz|tbz|tbnz|b\..*)$/;
+
+# Whether an instruction writes the register. In doubt it does not: then a
+# harmless place may be reported, but none is missed.
+sub writes {
+    my ($name, $operands, $n) = @_;
+    my $reg = qr/[xw]$n\b/;
+    # [x0, #16]! and [x0], #16 change the address register.
+    return 1 if $operands =~ /\[$reg[^\]]*\]!/ || $operands =~ /\[$reg\],/;
+    # These only read their first operand. Of the atomic operations, such as
+    # ldadd and swp, the first one is the source.
+    return 0 if $name =~ /^(?:st|f?ccmp|ccmn|f?cmp|cmn|tst|prf|swp|msr)/;
+    return 0 if $name =~ /^ld(?:add|clr|set|eor|[su]max|[su]min)/;
+    return 1 if $name =~ /^ld\w*p(?:sw)?$/ && $operands =~ /^\w+, $reg,/;
+    return $operands =~ /^$reg,/;
+}
+
+sub check {
+    my ($page, @next) = @_;
+    return unless $page->[1] eq 'adrp' && $page->[0] % 4096 >= 0xff8;
+    my ($n) = $page->[2] =~ /^x(\d+)/ or return;
+    # Loaded anew, it is another address.
+    return if $next[0][1] !~ $memory || writes(@{$next[0]}[1, 2], $n);
+    for my $i (1, 2) {
+        return if $i == 2 && ($next[1][1] =~ $branch || writes(@{$next[1]}[1, 2], $n));
+        next unless $next[$i][1] =~ $memory && $next[$i][2] =~ /\[x$n(?:, #\w+)?\](?:\s|$)/;
+        printf "%x: %s\n", $page->[0], join '; ', map { "$_->[1] $_->[2]" } $page, @next[0 .. $i];
+        $found++;
+        return;
+    }
+}
+
+my $lines = 0;
+while (<STDIN>) {
+    /^\s+([0-9a-f]+):\s+(?:[0-9a-f]{8}\s+)?(\S+)\s*(.*?)\s*$/ or next;
+    $lines++;
+    push @code, [hex $1, $2, $3];
+    next if @code < 4;
+    check(@code);
+    shift @code;
+}
+die "no ARM code to check\n" unless $lines > 1000;
+die "$found places can fail on a Cortex-A53 (erratum 843419)\n" if $found;
+print "no places that fail on a Cortex-A53\n";

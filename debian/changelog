@@ -1,3 +1,17 @@
+hifiberry-audiocontrol (0.27.4) trixie; urgency=medium
+
+  * Keep trying to reach MPD for two minutes after the start. The connection
+    was given up after five attempts, about 20 seconds, which can be too
+    short on a slow device.
+  * Be ready earlier at boot: use the sound card that config-boot has found,
+    if there is one, ask the configurator every second instead of every ten,
+    and do not wait for the network.
+  * Link with lld on arm64. GNU ld misses some of the places where the
+    processor of a Raspberry Pi 3 can load from a wrong address (erratum
+    843419), which can crash the program. The package build checks for them.
+
+ -- HiFiBerry <support@hifiberry.com>  Fri, 01 Jan 2027 14:20:00 +0100
+
 hifiberry-audiocontrol (0.27.3) trixie; urgency=medium
 
   * With ampd, the small covers of all albums are prepared in the background,

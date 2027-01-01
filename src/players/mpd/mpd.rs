@@ -963,9 +963,21 @@ impl MPDPlayerController {
         });
     }
 
+    /// Whether to stop trying to reach MPD.
+    ///
+    /// At boot we can be up long before MPD is, so the limit on attempts does
+    /// not count until MPD has been reached once or START_WINDOW is over.
+    fn gives_up(attempts: u32, max_attempts: u32, connected_before: bool,
+                since_start: std::time::Duration) -> bool {
+        // As long as the library initialization keeps trying.
+        const START_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+        attempts >= max_attempts && (connected_before || since_start >= START_WINDOW)
+    }
+
     /// Main event loop for listening to MPD events
     fn run_event_loop(hostname: &str, port: u16, running: Arc<AtomicBool>, player_arc: Arc<Self>) {
         let mut connected_before = false;
+        let start = std::time::Instant::now();
         while running.load(Ordering::SeqCst) {
             // Try to establish a connection for idle mode
             let idle_addr = format!("{}:{}", hostname, port);
@@ -982,7 +994,7 @@ impl MPDPlayerController {
                     let attempts = player_arc.increment_reconnect_attempts();
                     let max_attempts = player_arc.get_max_reconnect_attempts();
                     
-                    if attempts >= max_attempts {
+                    if Self::gives_up(attempts, max_attempts, connected_before, start.elapsed()) {
                         error!("Failed to connect to MPD after {} attempts, giving up", attempts);
                         player_arc.disable_connections(); // Mark connections as disabled
                         break; // Exit the loop and stop trying
@@ -2470,6 +2482,21 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use tempfile::TempDir;
+
+    #[test]
+    fn waits_for_mpd_at_boot_beyond_the_attempt_limit() {
+        let secs = std::time::Duration::from_secs;
+        let gives_up = MPDPlayerController::gives_up;
+        // Never reached so far: keep trying for two minutes.
+        assert!(!gives_up(5, 5, false, secs(20)));
+        assert!(!gives_up(24, 5, false, secs(119)));
+        assert!(gives_up(25, 5, false, secs(120)));
+        // A higher limit still counts after that.
+        assert!(!gives_up(25, 100, false, secs(125)));
+        // Reached before: the limit alone decides.
+        assert!(!gives_up(4, 5, true, secs(20)));
+        assert!(gives_up(5, 5, true, secs(20)));
+    }
 
     /// Appending leaves placement to MPD, so every track of the batch gets the
     /// same "no position" answer.
